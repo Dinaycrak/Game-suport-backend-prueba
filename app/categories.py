@@ -4,7 +4,7 @@ import psycopg
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, StringConstraints
 
-from app.common import ADMIN_ROLES, STAFF_ROLES
+from app.common import STAFF_ROLES
 from app.db import get_connection
 from app.dependencies import get_current_user, require_roles
 from app.errors import server_error
@@ -63,7 +63,7 @@ def list_categories(
 @router.post("", status_code=201)
 def create_category(
     payload: CategoryCreate,
-    current_user: dict = Depends(require_roles(*ADMIN_ROLES)),
+    current_user: dict = Depends(require_roles("ADMIN")),
 ):
     if payload.is_appeal and payload.is_activation:
         raise HTTPException(status_code=400, detail="A category cannot be both appeal and activation")
@@ -99,7 +99,7 @@ def create_category(
 def update_category(
     category_id: int,
     payload: CategoryUpdate,
-    current_user: dict = Depends(require_roles(*ADMIN_ROLES)),
+    current_user: dict = Depends(require_roles("ADMIN")),
 ):
     changes = payload.model_dump(exclude_unset=True)
     if not changes:
@@ -108,7 +108,6 @@ def update_category(
         if column in changes and changes[column] is None:
             raise HTTPException(status_code=400, detail=f"{column} cannot be null")
 
-    # Los nombres de columna salen del propio modelo (no del cliente), asi que es seguro.
     set_sql = ", ".join(f"{column} = %s" for column in changes)
 
     conn = get_connection()

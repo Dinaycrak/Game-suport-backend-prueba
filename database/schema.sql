@@ -1,7 +1,6 @@
 -- =====================================================================
--- Game Support System - esquema de la base de datos v2 (PostgreSQL)
--- Para una base NUEVA y vacia. Si ya tienes la base de la version
--- anterior, usa database/migration_v2.sql en su lugar.
+-- Game Support System - Esquema de base de datos v2 (PostgreSQL)
+-- Para una base NUEVA y vacia.
 -- =====================================================================
 
 -- ---------------------------------------------------------------- roles
@@ -31,13 +30,9 @@ DECLARE
 BEGIN
   SELECT id INTO owner_role_id FROM public.roles WHERE name = 'OWNER';
   IF owner_role_id IS NOT NULL AND NEW.role_id = owner_role_id THEN
-    -- Si el correo ya existe en OTRA fila, no es un OWNER nuevo: es un INSERT repetido que
-    -- ON CONFLICT (email) DO NOTHING (o la restriccion UNIQUE) se encargan de descartar/rechazar.
-    -- Sin esto, volver a correr el seed fallaba cuando el OWNER ya existia.
     IF EXISTS (SELECT 1 FROM public.users WHERE email = NEW.email AND id <> NEW.id) THEN
       RETURN NEW;
     END IF;
-    -- el candado evita que dos inserciones simultaneas creen dos OWNER
     PERFORM pg_advisory_xact_lock(84217002);
     IF EXISTS (SELECT 1 FROM public.users WHERE role_id = owner_role_id AND id <> NEW.id) THEN
       RAISE EXCEPTION 'Only one OWNER user can exist' USING ERRCODE = '23505';
@@ -59,7 +54,18 @@ CREATE TABLE IF NOT EXISTS public.user_status_history (
   previous_status character varying,
   new_status character varying NOT NULL
     CONSTRAINT user_status_history_new_status_check CHECK (new_status::text = ANY (ARRAY['ACTIVE','SUSPENDED']::text[])),
-  changed_by_user_id integer REFERENCES public.users(id),   -- NULL = sancion automatica del sistema
+  changed_by_user_id integer REFERENCES public.users(id),
+  reason text,
+  changed_at timestamp without time zone NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+-- ------------------------------------------------------ user_role_history
+CREATE TABLE IF NOT EXISTS public.user_role_history (
+  id serial PRIMARY KEY,
+  user_id integer NOT NULL REFERENCES public.users(id),
+  previous_role_id integer REFERENCES public.roles(id),
+  new_role_id integer NOT NULL REFERENCES public.roles(id),
+  changed_by_user_id integer NOT NULL REFERENCES public.users(id),
   reason text,
   changed_at timestamp without time zone NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
@@ -93,7 +99,6 @@ CREATE TABLE IF NOT EXISTS public.player_status_history (
 );
 
 -- ----------------------------------------------------------- categories
--- is_appeal / is_activation reemplazan la deteccion por nombre de categoria.
 CREATE TABLE IF NOT EXISTS public.categories (
   id serial PRIMARY KEY,
   name character varying NOT NULL UNIQUE,
@@ -128,8 +133,6 @@ CREATE TABLE IF NOT EXISTS public.tickets (
   updated_at timestamp without time zone NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
--- Generador del codigo TCK-XXXXX: lo calcula la base a partir del id, asi es
--- unico y nunca depende de la aplicacion. El backend inserta SIN la columna code.
 CREATE OR REPLACE FUNCTION public.set_ticket_code() RETURNS trigger AS $$
 BEGIN
   IF NEW.code IS NULL OR NEW.code = '' THEN
@@ -169,7 +172,7 @@ CREATE TABLE IF NOT EXISTS public.notifications (
 
 -- ------------------------------------------------------ system_settings
 CREATE TABLE IF NOT EXISTS public.system_settings (
-  id integer PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+  id integer NOT NULL DEFAULT 1 CHECK (id = 1),
   in_maintenance boolean NOT NULL DEFAULT false,
   maintenance_message character varying NOT NULL DEFAULT 'In Maintenance',
   updated_at timestamp without time zone NOT NULL DEFAULT CURRENT_TIMESTAMP

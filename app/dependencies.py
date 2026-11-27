@@ -43,8 +43,6 @@ def verify_password(plain_password: str, password_hash: str) -> bool:
             password_hash.encode("utf-8"),
         )
     except ValueError:
-        # Hash corrupto o contrasena de mas de 72 bytes: se trata como "no coincide"
-        # en lugar de devolver un error 500.
         return False
 
 
@@ -63,7 +61,6 @@ def get_current_user(
         payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
         user_id = int(payload.get("sub"))
     except (JWTError, TypeError, ValueError):
-        # TypeError/ValueError: token sin "sub" o con un "sub" que no es numerico.
         raise HTTPException(status_code=401, detail="Invalid authentication token")
 
     conn = get_connection()
@@ -89,15 +86,12 @@ def get_current_user(
         if not user:
             raise HTTPException(status_code=404, detail="User not found")
 
-        # Solo ACTIVE puede operar; una cuenta SUSPENDED es rechazada en cada peticion,
-        # aunque su token siga vigente.
         if user["account_status"] != "ACTIVE":
             raise HTTPException(
                 status_code=403,
                 detail=f"Account is {user['account_status'].lower()}. Access denied.",
             )
 
-        # En mantenimiento solo pueden operar ADMIN y OWNER.
         if (
             sys_settings
             and sys_settings["in_maintenance"]
@@ -114,10 +108,7 @@ def get_current_user(
 
 
 def require_roles(*allowed_roles: str):
-    """Dependencia reutilizable: exige que el usuario tenga uno de los roles dados.
-
-    Uso:  current_user: dict = Depends(require_roles("ADMIN", "HELPER"))
-    """
+    """Dependencia reutilizable: exige que el usuario tenga uno de los roles dados."""
 
     def checker(current_user: dict = Depends(get_current_user)) -> dict:
         if current_user["role"] not in allowed_roles:

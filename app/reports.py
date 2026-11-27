@@ -3,7 +3,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
-from app.common import ADMIN_ROLES, MAX_ACTIVE_TICKETS_PER_HELPER
+from app.common import MAX_ACTIVE_TICKETS_PER_HELPER
 from app.db import get_connection
 from app.dependencies import require_roles
 
@@ -19,7 +19,7 @@ def reports_summary(
     category_id: int | None = Query(default=None, gt=0),
     assignee_id: int | None = Query(default=None, gt=0),
     period: Literal["day", "week", "month"] = "month",
-    current_user: dict = Depends(require_roles(*ADMIN_ROLES)),
+    current_user: dict = Depends(require_roles("ADMIN")),
 ):
     """Metricas agregadas de tickets: por estado, prioridad, categoria, responsable
     y periodo. Todos los filtros son opcionales y se combinan."""
@@ -31,7 +31,6 @@ def reports_summary(
         where.append("t.created_at >= %s")
         params.append(date_from)
     if date_to:
-        # date_to es inclusivo: se compara contra el inicio del dia siguiente
         where.append("t.created_at < %s")
         params.append(date_to + timedelta(days=1))
     if status:
@@ -112,7 +111,6 @@ def reports_summary(
             )
             by_period = cur.fetchall()
 
-            # Carga actual de cada HELPER (independiente de los filtros): activos = no CLOSED.
             cur.execute(
                 """
                 SELECT u.id AS helper_id, u.full_name AS helper, u.account_status,

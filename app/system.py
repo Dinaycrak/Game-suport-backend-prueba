@@ -39,12 +39,10 @@ def update_maintenance(
     payload: MaintenanceUpdate,
     current_user: dict = Depends(require_roles(*ADMIN_ROLES)),
 ):
-    """Activa o desactiva el modo mantenimiento. Antes la unica forma era editar
-    la tabla system_settings a mano en la base de datos."""
+    """Activa o desactiva el modo mantenimiento."""
     conn = get_connection()
     try:
         with conn.cursor() as cur:
-            # UPSERT: si la fila id = 1 no existe todavia, se crea.
             cur.execute(
                 """
                 INSERT INTO public.system_settings (id, in_maintenance, maintenance_message, updated_at)

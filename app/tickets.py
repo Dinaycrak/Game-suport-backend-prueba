@@ -5,10 +5,8 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field, StringConstraints
 
 from app.common import (
-    ADMIN_ROLES,
     MAX_ACTIVE_TICKETS_PER_HELPER,
     ROLE_RANK,
-    STAFF_ROLES,
     create_notification,
     set_user_status,
 )
@@ -52,8 +50,6 @@ MAX_SUSPENDED_APPEAL_ATTEMPTS = 3
 # jugador suspendido. Esos eventos NO cuentan como "apelacion real" en la regla del duplicado.
 REJECTED_APPEAL_PREFIX = "Rejected appeal attempt"
 
-# strip_whitespace: "   " ya no pasa min_length para luego quedar vacio y romper el CHECK de
-# ticket_history.reason_or_note (que antes terminaba en error 500).
 Title = Annotated[str, StringConstraints(strip_whitespace=True, min_length=3, max_length=150)]
 Description = Annotated[str, StringConstraints(strip_whitespace=True, min_length=5, max_length=4000)]
 Note = Annotated[str, StringConstraints(strip_whitespace=True, min_length=3, max_length=1000)]
@@ -104,6 +100,14 @@ TICKET_COLUMNS = """
 # ===========================================================================
 # Helpers internos
 # ===========================================================================
+def _reject_owner(current_user: dict) -> None:
+    if current_user["role"] == "OWNER":
+        raise HTTPException(
+            status_code=403,
+            detail="OWNER does not manage or interact with tickets",
+        )
+
+
 def _insert_ticket(
     cur: psycopg.Cursor,
     *,
@@ -185,10 +189,6 @@ def _record_rejected_appeal_attempt(
     description: str,
     existing_ticket_id: int | None = None,
 ) -> int:
-    """Registra un intento de apelacion RECHAZADO sobre un jugador SUSPENDED y devuelve
-    el numero de intento (1, 2 o 3). El contador se mantiene igual en todos los tickets del jugador."""
-    # El contador es por jugador (compartido por todas las cuentas de soporte) y la base solo
-    # admite 0..3, asi que se topa en 3: con 3 la cuenta que intenta ya queda suspendida.
     attempt = min(_current_suspended_attempts(cur, player["id"]) + 1, MAX_SUSPENDED_APPEAL_ATTEMPTS)
 
     if existing_ticket_id is not None:
@@ -234,9 +234,6 @@ def _suspend_support_account(
     reason: str,
     notification: str,
 ) -> None:
-    """Sancion automatica: suspende la cuenta de soporte, deja rastro en
-    user_status_history (changed_by = NULL, o sea el sistema) y CONFIRMA la transaccion
-    para que la sancion persista aunque la peticion termine con 403."""
     set_user_status(cur, user_id, "SUSPENDED", reason, None)
     create_notification(cur, user_id, None, notification)
     conn.commit()
@@ -253,8 +250,6 @@ def _handle_appeal_rules(
     description: str,
     existing_ticket_id: int | None,
 ) -> None:
-    """Reglas de apelacion segun el estado del jugador. Lanza HTTPException(403) cuando
-    la apelacion no procede; si no lanza nada, la apelacion es valida."""
     status = player["player_status"]
     code = player["player_code"]
 
@@ -301,9 +296,6 @@ def _sync_tickets_with_player_status(
     new_player_status: str,
     status_reason: str,
 ) -> int:
-    """Se llama SOLO al entrar o salir de SUSPENDED.
-    Entrar: todos los tickets del jugador pasan a SUSPENDED (se guarda el estado previo en el historial).
-    Salir: vuelven a su estado previo y se reinicia el contador de intentos de apelacion."""
     affected = 0
 
     if new_player_status == "SUSPENDED":
@@ -364,6 +356,7 @@ def create_ticket(
     payload: TicketCreate,
     current_user: dict = Depends(get_current_user),
 ):
+    _reject_owner(current_user)
     conn = get_connection()
     try:
         with conn.cursor() as cur:
@@ -375,7 +368,6 @@ def create_ticket(
             if not category or not category["is_active"]:
                 raise HTTPException(status_code=400, detail="Invalid or inactive category")
 
-            # FOR UPDATE: serializa las peticiones sobre el mismo jugador (evita dos apelaciones simultaneas).
             cur.execute(
                 """
                 SELECT id, player_code, nickname, player_status
@@ -389,8 +381,6 @@ def create_ticket(
             if not player:
                 raise HTTPException(status_code=404, detail="Player not found for the given player_code")
 
-            # El TIPO de peticion lo define la categoria (is_appeal / is_activation),
-            # no lo que diga el cliente.
             is_appeal = category["is_appeal"]
             is_activation = category["is_activation"]
             status = player["player_status"]
@@ -471,10 +461,10 @@ def list_tickets(
     offset: int = Query(default=0, ge=0),
     current_user: dict = Depends(get_current_user),
 ):
+    _reject_owner(current_user)
     where: list[str] = []
     params: list = []
 
-    # CUSTOMER solo ve sus tickets; el staff ve la bandeja general.
     is_customer = current_user["role"] == "CUSTOMER"
     if is_customer:
         where.append("t.requester_id = %s")
@@ -543,6 +533,7 @@ def get_ticket_detail(
     ticket_id: int,
     current_user: dict = Depends(get_current_user),
 ):
+    _reject_owner(current_user)
     conn = get_connection()
     try:
         with conn.cursor() as cur:
@@ -594,19 +585,15 @@ def get_ticket_detail(
 
 
 # ===========================================================================
-# Asignacion manual (ADMIN / OWNER) y autoasignacion
+# Asignacion manual (ADMIN) y autoasignacion (ADMIN)
 # ===========================================================================
 @router.post("/auto-assign")
 def auto_assign_tickets(
-    current_user: dict = Depends(require_roles(*ADMIN_ROLES)),
+    current_user: dict = Depends(require_roles("ADMIN")),
 ):
-    """Reparte los tickets sin responsable (REGISTERED o REOPENED sin asignado) por orden de
-    llegada, siempre al HELPER con MENOR carga, hasta MAX_ACTIVE_TICKETS_PER_HELPER (3) tickets
-    activos por HELPER. Los tickets que no caben quedan pendientes."""
     conn = get_connection()
     try:
         with conn.cursor() as cur:
-            # Candado: dos autoasignaciones simultaneas no deben repartir el mismo cupo.
             cur.execute("SELECT pg_advisory_xact_lock(84217001);")
 
             cur.execute(
@@ -697,10 +684,8 @@ def auto_assign_tickets(
 def assign_ticket(
     ticket_id: int,
     payload: TicketAssign,
-    current_user: dict = Depends(require_roles(*ADMIN_ROLES)),
+    current_user: dict = Depends(require_roles("ADMIN")),
 ):
-    """Asignacion manual a un HELPER activo. La hace el ADMIN/OWNER (un HELPER no se asigna tickets).
-    La asignacion manual NO aplica el tope de 3: el administrador puede sobrecargar a proposito."""
     conn = get_connection()
     try:
         with conn.cursor() as cur:
@@ -778,6 +763,7 @@ def add_ticket_note(
     payload: TicketNoteCreate,
     current_user: dict = Depends(get_current_user),
 ):
+    _reject_owner(current_user)
     conn = get_connection()
     try:
         with conn.cursor() as cur:
@@ -802,7 +788,6 @@ def add_ticket_note(
             if payload.is_appeal:
                 if not ticket["player_id"]:
                     raise HTTPException(status_code=400, detail="This ticket has no player to appeal")
-                # Bloquea la fila del jugador y lee su estado ACTUAL.
                 cur.execute(
                     "SELECT id, player_code, player_status FROM public.players WHERE id = %s FOR UPDATE;",
                     (ticket["player_id"],),
@@ -828,7 +813,6 @@ def add_ticket_note(
             _add_history(cur, ticket_id, current_user["id"], event_type, current, current, payload.note)
             cur.execute("UPDATE public.tickets SET updated_at = CURRENT_TIMESTAMP WHERE id = %s;", (ticket_id,))
 
-            # Avisa a la otra parte: si escribe el solicitante, al responsable; si no, al solicitante.
             if current_user["id"] == ticket["requester_id"]:
                 if ticket["assignee_id"]:
                     create_notification(cur, ticket["assignee_id"], ticket_id,
@@ -858,6 +842,7 @@ def reopen_ticket(
     payload: TicketReopen,
     current_user: dict = Depends(get_current_user),
 ):
+    _reject_owner(current_user)
     conn = get_connection()
     try:
         with conn.cursor() as cur:
@@ -888,8 +873,6 @@ def reopen_ticket(
                     detail="Only RESOLVED or REJECTED tickets can be reopened (CLOSED is definitive)",
                 )
 
-            # Un intento de apelacion rechazado sobre un jugador suspendido no puede "revivirse":
-            # seria una forma de saltarse la regla de apelacion unica.
             cur.execute(
                 """
                 SELECT 1 FROM public.ticket_history
@@ -938,17 +921,17 @@ def reopen_ticket(
 
 
 # ===========================================================================
-# Cambio de estado del ticket (HELPER asignado / ADMIN / OWNER)
+# Cambio de estado del ticket (HELPER asignado / ADMIN)
 # ===========================================================================
 @router.patch("/{ticket_id}/status")
 def update_ticket_status(
     ticket_id: int,
     payload: TicketStatusUpdate,
-    current_user: dict = Depends(require_roles(*STAFF_ROLES)),
+    current_user: dict = Depends(require_roles("HELPER", "ADMIN")),
 ):
     actor_role = current_user["role"]
-    if payload.suspend_requester_account and actor_role not in ADMIN_ROLES:
-        raise HTTPException(status_code=403, detail="Only ADMIN or OWNER can suspend a user account")
+    if payload.suspend_requester_account and actor_role != "ADMIN":
+        raise HTTPException(status_code=403, detail="Only ADMIN can suspend a user account")
 
     if payload.new_status == "RESOLVED" and not payload.final_resolution:
         raise HTTPException(status_code=400, detail="final_resolution is required to mark a ticket as RESOLVED")
@@ -972,7 +955,6 @@ def update_ticket_status(
             if not ticket:
                 raise HTTPException(status_code=404, detail="Ticket not found")
 
-            # Un HELPER no se asigna tickets (lo hace el ADMIN), asi que solo trabaja los suyos.
             if actor_role == "HELPER" and ticket["assignee_id"] != current_user["id"]:
                 raise HTTPException(
                     status_code=403,
@@ -993,7 +975,6 @@ def update_ticket_status(
                     )
                 raise HTTPException(status_code=400, detail=detail)
 
-            # Resolucion final: se fija al RESOLVER o RECHAZAR; al CERRAR se conserva la que ya tenia.
             if payload.new_status == "RESOLVED":
                 final_resolution = payload.final_resolution
             elif payload.new_status == "REJECTED":
@@ -1059,13 +1040,13 @@ def update_ticket_status(
 
 
 # ===========================================================================
-# Cambio de estado del jugador (HELPER / ADMIN / OWNER)
+# Cambio de estado del jugador (HELPER / ADMIN)
 # ===========================================================================
 @router.patch("/players/{player_id}/status")
 def update_player_status(
     player_id: int,
     payload: PlayerStatusUpdate,
-    current_user: dict = Depends(require_roles(*STAFF_ROLES)),
+    current_user: dict = Depends(require_roles("HELPER", "ADMIN")),
 ):
     conn = get_connection()
     try:
@@ -1102,7 +1083,6 @@ def update_player_status(
                 (player_id, previous_status, payload.player_status, current_user["id"], payload.status_reason),
             )
 
-            # Los tickets solo se sincronizan al ENTRAR o SALIR de SUSPENDED.
             was_suspended = previous_status == "SUSPENDED"
             is_suspended = payload.player_status == "SUSPENDED"
             synced = 0

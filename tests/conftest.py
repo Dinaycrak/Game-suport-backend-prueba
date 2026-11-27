@@ -1,7 +1,7 @@
 """Pruebas de integracion: necesitan una base PostgreSQL VACIA SOLO PARA PRUEBAS.
 
     export TEST_DATABASE_URL=postgresql://usuario:clave@localhost:5432/gamesupport_test
-    export DB_SSLMODE=disable          # si es local sin SSL
+    export DB_SSLMODE=disable
     psql "$TEST_DATABASE_URL" -f database/schema.sql
     pytest -v
 
@@ -27,7 +27,7 @@ import seed_data  # noqa: E402
 
 TABLES = (
     "notifications, ticket_history, tickets, player_status_history, players, "
-    "user_status_history, users, categories, roles, system_settings"
+    "user_status_history, user_role_history, users, categories, roles, system_settings"
 )
 
 
@@ -39,7 +39,6 @@ def fresh_database():
     conn.commit()
     conn.close()
     seed_data.seed()
-    # el contador anti fuerza bruta vive en memoria: se reinicia entre pruebas
     from app import players
     players._FAILED_ATTEMPTS.clear()
     yield

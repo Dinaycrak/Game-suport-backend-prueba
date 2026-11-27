@@ -4,7 +4,7 @@ import psycopg
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field, StringConstraints
 
-from app.common import ROLE_RANK, create_notification, set_user_status
+from app.common import ROLE_RANK, create_notification, record_user_role_change, set_user_status
 from app.db import get_connection
 from app.dependencies import get_current_user, hash_password, require_roles
 from app.errors import server_error
@@ -12,7 +12,6 @@ from app.errors import server_error
 router = APIRouter(prefix="/users", tags=["Users"])
 
 RoleFilterType = Literal["OWNER", "ADMIN", "HELPER", "CUSTOMER"]
-# El rol OWNER es unico: no se puede crear ni asignar por la API.
 AssignableRoleType = Literal["ADMIN", "HELPER", "CUSTOMER"]
 AccountStatusType = Literal["ACTIVE", "SUSPENDED"]
 
@@ -36,12 +35,9 @@ class UserCreate(BaseModel):
         str, StringConstraints(strip_whitespace=True, min_length=5, max_length=150, pattern=EMAIL_PATTERN)
     ]
     password: str = Field(..., min_length=8, max_length=72)
-    role_name: AssignableRoleType = "CUSTOMER"
+    role_name: AssignableRoleType = "HELPER"
 
 
-# ---------------------------------------------------------------------------
-# Consultas
-# ---------------------------------------------------------------------------
 @router.get("/me")
 def get_me(current_user: dict = Depends(get_current_user)):
     conn = get_connection()
@@ -110,7 +106,6 @@ def user_status_history(
     user_id: int,
     current_user: dict = Depends(require_roles("ADMIN", "OWNER")),
 ):
-    """Auditoria: todos los cambios de estado de una cuenta (manuales y automaticos)."""
     conn = get_connection()
     try:
         with conn.cursor() as cur:
@@ -133,19 +128,54 @@ def user_status_history(
         conn.close()
 
 
-# ---------------------------------------------------------------------------
-# Crear usuario de soporte
-# ---------------------------------------------------------------------------
+@router.get("/{user_id}/role-history")
+def user_role_history(
+    user_id: int,
+    current_user: dict = Depends(require_roles("OWNER")),
+):
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT id FROM public.users WHERE id = %s;", (user_id,))
+            if not cur.fetchone():
+                raise HTTPException(status_code=404, detail="User not found")
+            cur.execute(
+                """
+                SELECT h.id,
+                       pr.name AS previous_role,
+                       nr.name AS new_role,
+                       h.reason,
+                       h.changed_at,
+                       h.changed_by_user_id,
+                       cu.full_name AS changed_by_name
+                FROM public.user_role_history h
+                LEFT JOIN public.roles pr ON h.previous_role_id = pr.id
+                JOIN public.roles nr ON h.new_role_id = nr.id
+                LEFT JOIN public.users cu ON h.changed_by_user_id = cu.id
+                WHERE h.user_id = %s
+                ORDER BY h.id DESC;
+                """,
+                (user_id,),
+            )
+            return {"user_id": user_id, "history": cur.fetchall()}
+    finally:
+        conn.close()
+
+
 @router.post("", status_code=201)
 def create_user(
     payload: UserCreate,
     current_user: dict = Depends(require_roles("ADMIN", "OWNER")),
 ):
-    # Cada quien solo crea cuentas de rango menor al suyo.
     if ROLE_RANK[payload.role_name] >= ROLE_RANK[current_user["role"]]:
         raise HTTPException(
             status_code=403,
             detail=f"{current_user['role']} cannot create {payload.role_name} accounts",
+        )
+    if current_user["role"] == "ADMIN" and payload.role_name == "CUSTOMER":
+        raise HTTPException(
+            status_code=403,
+            detail="ADMIN cannot create CUSTOMER accounts",
         )
 
     conn = get_connection()
@@ -185,9 +215,6 @@ def create_user(
         conn.close()
 
 
-# ---------------------------------------------------------------------------
-# Cambiar rol (solo OWNER)
-# ---------------------------------------------------------------------------
 @router.patch("/{user_id}/role")
 def update_user_role(
     user_id: int,
@@ -207,7 +234,7 @@ def update_user_role(
 
             cur.execute(
                 """
-                SELECT u.id, u.account_status, r.name AS current_role
+                SELECT u.id, u.account_status, u.role_id, r.name AS current_role
                 FROM public.users u
                 JOIN public.roles r ON u.role_id = r.id
                 WHERE u.id = %s
@@ -238,6 +265,15 @@ def update_user_role(
             )
             updated_user = cur.fetchone()
 
+            record_user_role_change(
+                cur,
+                user_id,
+                user_row["role_id"],
+                role_row["id"],
+                current_user["id"],
+                payload.reason,
+            )
+
             create_notification(
                 cur,
                 user_id,
@@ -262,9 +298,6 @@ def update_user_role(
         conn.close()
 
 
-# ---------------------------------------------------------------------------
-# Cambiar estado de la cuenta (respetando la jerarquia)
-# ---------------------------------------------------------------------------
 @router.patch("/{user_id}/status")
 def update_user_status(
     user_id: int,
@@ -292,14 +325,15 @@ def update_user_status(
             if not target:
                 raise HTTPException(status_code=404, detail="User not found")
 
+            if target["target_role"] == "OWNER":
+                raise HTTPException(status_code=403, detail="The OWNER account status cannot be changed")
+
             if actor_role == "HELPER":
-                # HELPER: solo reactivar cuentas CUSTOMER.
                 if payload.account_status != "ACTIVE":
                     raise HTTPException(status_code=403, detail="HELPER can only set account status to ACTIVE")
                 if target["target_role"] != "CUSTOMER":
                     raise HTTPException(status_code=403, detail="HELPER can only activate CUSTOMER accounts")
             elif ROLE_RANK[target["target_role"]] >= ROLE_RANK[actor_role]:
-                # ADMIN gestiona HELPER y CUSTOMER; OWNER gestiona a todos los demas.
                 raise HTTPException(
                     status_code=403,
                     detail=f"{actor_role} cannot change the status of {target['target_role']} accounts",

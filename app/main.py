@@ -19,9 +19,11 @@ logger = logging.getLogger("game_support")
 
 app = FastAPI(title="Game Support System API", version="1.0.0")
 
-# CORS: sin esto un frontend web (React, Vue, etc.) en otro origen no puede llamar a la API.
-# Define CORS_ORIGINS en el .env separado por comas, p. ej. "http://localhost:5173,https://mi-front.com".
-_origins = [o.strip() for o in os.getenv("CORS_ORIGINS", "http://localhost:3000,http://localhost:5173").split(",") if o.strip()]
+_origins = [
+    o.strip()
+    for o in os.getenv("CORS_ORIGINS", "http://localhost:3000,http://localhost:5173").split(",")
+    if o.strip()
+]
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_origins,
@@ -61,7 +63,6 @@ def root():
             "maintenance_message": system_settings["maintenance_message"],
         }
     except Exception:
-        # Antes se devolvia str(exc) al cliente (podia incluir datos de la conexion).
         logger.exception("Error en GET /")
         return {
             "status": "degraded",

@@ -1,12 +1,9 @@
 -- =====================================================================
--- MIGRACION v1 -> v2 (para la base que YA existe, p. ej. la de Supabase)
--- Se puede ejecutar varias veces sin romper nada (es idempotente).
--- Todo corre dentro de una transaccion: si algo falla, no se aplica nada.
--- Ejecutalo en Supabase: SQL Editor -> pegar -> Run.
+-- MIGRACION v1 -> v2 (para base existente, idempotente)
 -- =====================================================================
 BEGIN;
 
--- 1) ROLES: agregar el rol OWNER ------------------------------------------------
+-- 1) ROLES: agregar el rol OWNER
 DO $$
 DECLARE c record;
 BEGIN
@@ -20,7 +17,7 @@ ALTER TABLE public.roles
   CHECK (name::text = ANY (ARRAY['CUSTOMER','HELPER','ADMIN','OWNER']::text[]));
 INSERT INTO public.roles (name) VALUES ('OWNER') ON CONFLICT (name) DO NOTHING;
 
--- 2) USERS: BLOCKED deja de existir (la especificacion solo tiene ACTIVE y SUSPENDED) ---
+-- 2) USERS: BLOCKED pasa a SUSPENDED; account_status queda en ACTIVE / SUSPENDED
 UPDATE public.users
 SET account_status = 'SUSPENDED',
     status_reason = COALESCE(status_reason, 'Migrated from BLOCKED status')
@@ -38,20 +35,16 @@ ALTER TABLE public.users
   ADD CONSTRAINT users_account_status_check
   CHECK (account_status::text = ANY (ARRAY['ACTIVE','SUSPENDED']::text[]));
 
--- 3) Solo puede existir un OWNER -------------------------------------------------------
+-- 3) Solo puede existir un OWNER
 CREATE OR REPLACE FUNCTION public.enforce_single_owner() RETURNS trigger AS $$
 DECLARE
   owner_role_id integer;
 BEGIN
   SELECT id INTO owner_role_id FROM public.roles WHERE name = 'OWNER';
   IF owner_role_id IS NOT NULL AND NEW.role_id = owner_role_id THEN
-    -- Si el correo ya existe en OTRA fila, no es un OWNER nuevo: es un INSERT repetido que
-    -- ON CONFLICT (email) DO NOTHING (o la restriccion UNIQUE) se encargan de descartar/rechazar.
-    -- Sin esto, volver a correr el seed fallaba cuando el OWNER ya existia.
     IF EXISTS (SELECT 1 FROM public.users WHERE email = NEW.email AND id <> NEW.id) THEN
       RETURN NEW;
     END IF;
-    -- el candado evita que dos inserciones simultaneas creen dos OWNER
     PERFORM pg_advisory_xact_lock(84217002);
     IF EXISTS (SELECT 1 FROM public.users WHERE role_id = owner_role_id AND id <> NEW.id) THEN
       RAISE EXCEPTION 'Only one OWNER user can exist' USING ERRCODE = '23505';
@@ -66,7 +59,7 @@ CREATE TRIGGER trg_single_owner
   BEFORE INSERT OR UPDATE OF role_id ON public.users
   FOR EACH ROW EXECUTE FUNCTION public.enforce_single_owner();
 
--- 4) Tablas de historial nuevas -------------------------------------------------------
+-- 4) Tablas de historial
 CREATE TABLE IF NOT EXISTS public.user_status_history (
   id serial PRIMARY KEY,
   user_id integer NOT NULL REFERENCES public.users(id),
@@ -74,6 +67,16 @@ CREATE TABLE IF NOT EXISTS public.user_status_history (
   new_status character varying NOT NULL
     CONSTRAINT user_status_history_new_status_check CHECK (new_status::text = ANY (ARRAY['ACTIVE','SUSPENDED']::text[])),
   changed_by_user_id integer REFERENCES public.users(id),
+  reason text,
+  changed_at timestamp without time zone NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS public.user_role_history (
+  id serial PRIMARY KEY,
+  user_id integer NOT NULL REFERENCES public.users(id),
+  previous_role_id integer REFERENCES public.roles(id),
+  new_role_id integer NOT NULL REFERENCES public.roles(id),
+  changed_by_user_id integer NOT NULL REFERENCES public.users(id),
   reason text,
   changed_at timestamp without time zone NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
@@ -89,11 +92,10 @@ CREATE TABLE IF NOT EXISTS public.player_status_history (
   changed_at timestamp without time zone NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
--- 5) CATEGORIES: banderas is_appeal / is_activation ------------------------------------
+-- 5) CATEGORIES: banderas is_appeal / is_activation
 ALTER TABLE public.categories ADD COLUMN IF NOT EXISTS is_appeal boolean NOT NULL DEFAULT false;
 ALTER TABLE public.categories ADD COLUMN IF NOT EXISTS is_activation boolean NOT NULL DEFAULT false;
 
--- Conserva el comportamiento anterior: lo que se detectaba por nombre pasa a ser bandera.
 UPDATE public.categories SET is_appeal = true
 WHERE name ILIKE '%appeal%' AND NOT is_activation;
 UPDATE public.categories SET is_activation = true
@@ -107,7 +109,7 @@ BEGIN
   END IF;
 END $$;
 
--- 6) TICKETS: formato del codigo, tope de intentos y generador automatico ---------------
+-- 6) TICKETS: formato del codigo, tope de intentos y generador automatico
 UPDATE public.tickets SET suspended_appeal_attempts = 3 WHERE suspended_appeal_attempts > 3;
 UPDATE public.tickets SET suspended_appeal_attempts = 0 WHERE suspended_appeal_attempts < 0;
 
@@ -138,7 +140,7 @@ CREATE TRIGGER trg_set_ticket_code
   BEFORE INSERT ON public.tickets
   FOR EACH ROW EXECUTE FUNCTION public.set_ticket_code();
 
--- 7) Indices y seguridad (RLS) --------------------------------------------------------
+-- 7) Indices y RLS
 CREATE INDEX IF NOT EXISTS idx_tickets_requester      ON public.tickets (requester_id);
 CREATE INDEX IF NOT EXISTS idx_tickets_assignee       ON public.tickets (assignee_id, current_status);
 CREATE INDEX IF NOT EXISTS idx_tickets_player         ON public.tickets (player_id);
@@ -148,9 +150,11 @@ CREATE INDEX IF NOT EXISTS idx_history_ticket         ON public.ticket_history (
 CREATE INDEX IF NOT EXISTS idx_history_ticket_event   ON public.ticket_history (ticket_id, event_type);
 CREATE INDEX IF NOT EXISTS idx_notifications_user     ON public.notifications (user_id, is_read, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_user_status_hist_user  ON public.user_status_history (user_id, id);
+CREATE INDEX IF NOT EXISTS idx_user_role_hist_user    ON public.user_role_history (user_id, id);
 CREATE INDEX IF NOT EXISTS idx_player_status_hist_pl  ON public.player_status_history (player_id, id);
 
 ALTER TABLE public.user_status_history   ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.user_role_history     ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.player_status_history ENABLE ROW LEVEL SECURITY;
 
 COMMIT;

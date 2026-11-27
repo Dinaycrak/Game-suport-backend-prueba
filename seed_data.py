@@ -11,11 +11,9 @@ from app.dependencies import hash_password
 
 TABLES = (
     "notifications, ticket_history, tickets, player_status_history, players, "
-    "user_status_history, users, categories, roles, system_settings"
+    "user_status_history, user_role_history, users, categories, roles, system_settings"
 )
 
-# (nombre, descripcion, is_appeal, is_activation)
-# OJO: el TIPO de ticket lo definen las banderas is_appeal / is_activation, no el nombre.
 CATEGORIES = [
     ("Account Appeal", "Apelacion de bloqueo o baneo de un jugador", True, False),
     ("Account Activation", "Activacion de una cuenta en descanso (IN_REST)", False, True),

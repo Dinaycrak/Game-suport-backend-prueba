@@ -1,5 +1,5 @@
-"""Piezas compartidas por varios routers: jerarquia de roles, notificaciones
-y cambios de estado de cuentas con su historial."""
+"""Piezas compartidas por varios routers: jerarquia de roles, notificaciones,
+cambios de estado de cuentas y registros de historial."""
 import psycopg
 
 # Jerarquia: un rol solo puede gestionar cuentas de rango MENOR al suyo.
@@ -73,3 +73,22 @@ def set_user_status(
             ),
         )
     return previous
+
+
+def record_user_role_change(
+    cur: psycopg.Cursor,
+    user_id: int,
+    previous_role_id: int,
+    new_role_id: int,
+    changed_by_user_id: int,
+    reason: str | None,
+) -> None:
+    """Deja rastro auditable en user_role_history al cambiar el rol de un usuario."""
+    cur.execute(
+        """
+        INSERT INTO public.user_role_history
+            (user_id, previous_role_id, new_role_id, changed_by_user_id, reason)
+        VALUES (%s, %s, %s, %s, %s);
+        """,
+        (user_id, previous_role_id, new_role_id, changed_by_user_id, reason),
+    )

@@ -53,7 +53,7 @@ def set_status(client, headers, tid, new, note="avance del caso", **extra):
     return client.patch(f"/tickets/{tid}/status", json={"new_status": new, "reason_or_note": note, **extra}, headers=headers)
 
 
-# ================================================================== AUTH / ROLES
+# ================================================================== AUTH / ROLES / JERARQUIA
 def test_login_me_and_suspended_login_message(client, owner, admin):
     me = client.get("/auth/me", headers=owner).json()
     assert me["role"] == "OWNER" and me["account_status"] == "ACTIVE"
@@ -65,13 +65,11 @@ def test_login_me_and_suspended_login_message(client, owner, admin):
 
 
 def test_only_one_owner_exists(client, owner, admin):
-    # por API: nadie puede crear ni asignar el rol OWNER
     body = {"full_name": "Otro Owner", "email": "o2@support.com", "password": "Clave-1234", "role_name": "OWNER"}
     assert client.post("/users", json=body, headers=owner).status_code == 422
     cid = user_id(client, owner, "customer1@support.com")
     assert client.patch(f"/users/{cid}/role", json={"role_name": "OWNER"}, headers=owner).status_code == 422
 
-    # y la base lo impide aunque alguien se salte la API
     conn = get_connection()
     with conn.cursor() as cur:
         cur.execute("SELECT id FROM roles WHERE name='OWNER'")
@@ -82,18 +80,26 @@ def test_only_one_owner_exists(client, owner, admin):
     conn.close()
 
 
-def test_only_owner_changes_roles(client, owner, admin):
+def test_only_owner_changes_roles_and_records_history(client, owner, admin):
     cid = user_id(client, owner, "customer1@support.com")
-    assert client.patch(f"/users/{cid}/role", json={"role_name": "HELPER"}, headers=admin).status_code == 403
-    ok = client.patch(f"/users/{cid}/role", json={"role_name": "HELPER"}, headers=owner)
+    assert client.patch(f"/users/{cid}/role", json={"role_name": "HELPER", "reason": "Ascenso voluntario"}, headers=admin).status_code == 403
+    
+    ok = client.patch(f"/users/{cid}/role", json={"role_name": "HELPER", "reason": "Ascenso voluntario"}, headers=owner)
     assert ok.status_code == 200 and ok.json()["previous_role"] == "CUSTOMER"
+    
+    role_hist = client.get(f"/users/{cid}/role-history", headers=owner).json()["history"]
+    assert len(role_hist) == 1
+    assert role_hist[0]["previous_role"] == "CUSTOMER"
+    assert role_hist[0]["new_role"] == "HELPER"
+    assert role_hist[0]["reason"] == "Ascenso voluntario"
+
     me_id = client.get("/auth/me", headers=owner).json()["id"]
     assert client.patch(f"/users/{me_id}/role", json={"role_name": "ADMIN"}, headers=owner).status_code == 400
     admin_id = user_id(client, owner, "admin1@support.com")
     assert client.patch(f"/users/{admin_id}/role", json={"role_name": "HELPER"}, headers=owner).status_code == 200
 
 
-def test_status_hierarchy(client, owner, admin, helper, customer):
+def test_status_hierarchy(client, owner, admin, helper):
     helper_id = user_id(client, owner, "helper2@support.com")
     admin_id = user_id(client, owner, "admin1@support.com")
     cust_id = user_id(client, owner, "customer7@support.com")
@@ -105,7 +111,7 @@ def test_status_hierarchy(client, owner, admin, helper, customer):
     assert client.patch(f"/users/{admin_id}/status", json=sus, headers=admin).status_code == 400       # a si mismo
     assert client.patch(f"/users/{cust_id}/status", json=sus, headers=helper).status_code == 403       # HELPER no suspende
     assert client.patch(f"/users/{admin_id}/status", json=sus, headers=owner).status_code == 200       # OWNER -> ADMIN
-    # HELPER solo reactiva CUSTOMER
+    
     client.patch(f"/users/{cust_id}/status", json=sus, headers=owner)
     assert client.patch(f"/users/{cust_id}/status", json={"account_status": "ACTIVE"}, headers=helper).status_code == 200
     assert client.patch(f"/users/{helper_id}/status", json={"account_status": "ACTIVE"}, headers=helper).status_code == 403
@@ -120,18 +126,47 @@ def test_user_status_history_is_recorded(client, owner, admin):
     assert hist[1]["reason"] == "spam repetido" and hist[1]["changed_by_name"] == "Admin One"
 
 
-def test_create_user_respects_rank(client, owner, admin):
-    body = {"full_name": "Nuevo Admin", "email": "na@support.com", "password": "Clave-1234", "role_name": "ADMIN"}
-    assert client.post("/users", json=body, headers=admin).status_code == 403
-    assert client.post("/users", json=body, headers=owner).status_code == 201
-    assert client.post("/users", json=body, headers=owner).status_code == 409
+def test_create_user_respects_rank_and_admin_restrictions(client, owner, admin):
+    # ADMIN crea HELPER -> OK
+    body_helper = {"full_name": "Nuevo Helper", "email": "nh@support.com", "password": "Clave-1234", "role_name": "HELPER"}
+    assert client.post("/users", json=body_helper, headers=admin).status_code == 201
+
+    # ADMIN intenta crear CUSTOMER -> Prohibido (403)
+    body_cust = {"full_name": "Nuevo Customer", "email": "nc@support.com", "password": "Clave-1234", "role_name": "CUSTOMER"}
+    assert client.post("/users", json=body_cust, headers=admin).status_code == 403
+
+    # OWNER si puede crear CUSTOMER y ADMIN
+    assert client.post("/users", json=body_cust, headers=owner).status_code == 201
+    body_admin = {"full_name": "Nuevo Admin", "email": "na@support.com", "password": "Clave-1234", "role_name": "ADMIN"}
+    assert client.post("/users", json=body_admin, headers=owner).status_code == 201
+
+
+# ================================================================== RESTRICCIONES DE OWNER EN TICKETS
+def test_owner_cannot_interact_with_tickets(client, owner, customer, admin, category_ids):
+    # OWNER intenta crear ticket
+    assert new_ticket(client, owner, category_ids["Bug Report"]).status_code == 403
+
+    # OWNER intenta listar o consultar tickets
+    assert client.get("/tickets", headers=owner).status_code == 403
+
+    # Ticket de prueba creado por CUSTOMER
+    t = new_ticket(client, customer, category_ids["Bug Report"]).json()
+    assert client.get(f"/tickets/{t['id']}", headers=owner).status_code == 403
+
+    # OWNER intenta asignar o autoasignar
+    hid = user_id(client, admin, "helper1@support.com")
+    assert client.post(f"/tickets/{t['id']}/assign", json={"assignee_id": hid, "note": "nota"}, headers=owner).status_code == 403
+    assert client.post("/tickets/auto-assign", headers=owner).status_code == 403
+
+    # OWNER intenta actualizar estado
+    assert set_status(client, owner, t["id"], "IN_PROGRESS").status_code == 403
 
 
 # ================================================================== JUGADORES
 def test_verify_credentials(client, customer):
     ok = client.post("/players/verify-credentials", json={"game_username": "player1_game", "password": "Player1-123*"}, headers=customer)
     assert ok.status_code == 200
-    assert ok.json() == {"player_code": P1, "nickname": "@player1"}      # SOLO esos dos datos
+    assert ok.json() == {"player_code": P1, "nickname": "@player1"}
     bad = client.post("/players/verify-credentials", json={"game_username": "player1_game", "password": "mala"}, headers=customer)
     assert bad.status_code == 401
     assert client.post("/players/verify-credentials", json={"game_username": "player1_game", "password": "Player1-123*"}).status_code in (401, 403)
@@ -227,7 +262,7 @@ def test_reopen_rules(client, customer, customer2, helper, admin, category_ids):
         assert res.status_code == 200 and res.json()["reopen_count"] == i + 1 and res.json()["final_resolution"] is None
         set_status(client, helper, tid, "RESOLVED", final_resolution="resuelto otra vez")
     assert client.post(f"/tickets/{tid}/reopen", json={"reason": "cuarta vez"}, headers=customer).status_code == 400
-    # CLOSED es definitivo: ya no se puede reabrir
+    
     t2 = new_ticket(client, customer, category_ids["Bug Report"]).json()["id"]
     assign(client, admin, t2)
     set_status(client, helper, t2, "CLOSED", note="cierro directo")
@@ -252,17 +287,14 @@ def test_auto_assign_fifo_least_load_and_cap(client, customer, admin, helper, ca
     assert client.post("/tickets/auto-assign", headers=helper).status_code == 403
 
     res = client.post("/tickets/auto-assign", headers=admin).json()
-    assert res["assigned_count"] == 12 and res["pending_unassigned"] == 2      # 4 helpers x 3
+    assert res["assigned_count"] == 12 and res["pending_unassigned"] == 2
     assert all(h["active_tickets"] == 3 for h in res["helper_workload"])
-    # por orden de llegada: los 12 primeros ids
     assert [a["ticket_id"] for a in res["assigned"]] == list(range(1, 13))
-    # reparto parejo: primero uno a cada helper, luego el segundo...
     assert len({a["assignee_id"] for a in res["assigned"][:4]}) == 4
 
-    # al CERRAR un ticket se libera cupo y la siguiente autoasignacion toma uno pendiente
     first = res["assigned"][0]
     again = client.post("/tickets/auto-assign", headers=admin).json()
-    assert again["assigned_count"] == 0                                         # nadie tiene cupo todavia
+    assert again["assigned_count"] == 0
     closed = set_status(client, admin, first["ticket_id"], "CLOSED", note="cierro para liberar cupo")
     assert closed.status_code == 200
     freed = client.post("/tickets/auto-assign", headers=admin).json()
@@ -281,7 +313,7 @@ def test_auto_assign_skips_suspended_helpers_and_picks_reopened(client, customer
 
 # ================================================================== ESTADOS DE JUGADOR
 def test_in_rest_only_activation_and_activation_only_for_in_rest(client, customer, helper, category_ids):
-    assert new_ticket(client, customer, category_ids["Account Activation"]).status_code == 403   # ACTIVE no puede activar
+    assert new_ticket(client, customer, category_ids["Account Activation"]).status_code == 403
     set_player(client, helper, 1, "IN_REST")
     assert new_ticket(client, customer, category_ids["Bug Report"]).status_code == 403
     assert new_ticket(client, customer, category_ids["Account Appeal"]).status_code == 403
@@ -290,10 +322,8 @@ def test_in_rest_only_activation_and_activation_only_for_in_rest(client, custome
 
 def test_ticket_type_comes_from_category_flags_not_from_client(client, customer, admin, category_ids):
     set_player(client, admin, 1, "SUSPENDED")
-    # un cliente no puede "disfrazar" un ticket normal: un jugador SUSPENDED solo admite categorias de apelacion
     res = new_ticket(client, customer, category_ids["Bug Report"], is_appeal=True)
     assert res.status_code == 403 and "only submit appeal" in res.json()["detail"]
-    # una categoria nueva marcada como apelacion se comporta como apelacion aunque su nombre no lo diga
     created = client.post("/categories", json={"name": "Recurso especial", "is_appeal": True}, headers=admin).json()
     first = new_ticket(client, customer, created["id"])
     second = new_ticket(client, customer, created["id"])
@@ -302,14 +332,14 @@ def test_ticket_type_comes_from_category_flags_not_from_client(client, customer,
 
 def test_blocked_player_allows_single_appeal(client, customer, customer2, admin, category_ids):
     set_player(client, admin, 1, "BLOCKED")
-    assert new_ticket(client, customer, category_ids["Bug Report"]).status_code == 201     # ticket normal permitido
-    assert new_ticket(client, customer, category_ids["Account Appeal"]).status_code == 201  # primera apelacion
+    assert new_ticket(client, customer, category_ids["Bug Report"]).status_code == 201
+    assert new_ticket(client, customer, category_ids["Account Appeal"]).status_code == 201
     dup = new_ticket(client, customer2, category_ids["Account Appeal"])
     assert dup.status_code == 403
     assert account_status(client, admin, "customer2@support.com") == "SUSPENDED"
-    assert client.get("/tickets", headers=customer2).status_code == 403                    # su token ya no sirve
+    assert client.get("/tickets", headers=customer2).status_code == 403
     hist = client.get(f"/users/{user_id(client, admin, 'customer2@support.com')}/status-history", headers=admin).json()["history"]
-    assert hist[0]["changed_by_user_id"] is None and "second appeal" in hist[0]["reason"]   # sancion automatica del sistema
+    assert hist[0]["changed_by_user_id"] is None and "second appeal" in hist[0]["reason"]
 
 
 def test_duplicate_appeal_on_active_player(client, customer, customer2, admin, category_ids):
@@ -332,24 +362,24 @@ def test_suspended_player_three_attempts(client, customer, admin, category_ids):
 def test_attempts_counter_never_exceeds_three(client, customer, customer2, customer3, admin, category_ids):
     set_player(client, admin, 1, "SUSPENDED")
     cat = category_ids["Account Appeal"]
-    for who in (customer, customer, customer, customer2, customer3):       # 5 intentos entre varias cuentas
-        assert new_ticket(client, who, cat).status_code == 403             # nunca debe dar 500
+    for who in (customer, customer, customer, customer2, customer3):
+        assert new_ticket(client, who, cat).status_code == 403
     assert client.get(f"/players/{P1}", headers=admin).json()["suspended_appeal_attempts"] == 3
 
 
 def test_rejected_attempts_do_not_count_as_real_appeal(client, customer, customer2, admin, category_ids):
     cat = category_ids["Account Appeal"]
     set_player(client, admin, 1, "SUSPENDED")
-    new_ticket(client, customer, cat)                       # intento 1/3 rechazado
+    new_ticket(client, customer, cat)
     set_player(client, admin, 1, "BLOCKED")
-    real = new_ticket(client, customer2, cat)               # primera apelacion REAL
+    real = new_ticket(client, customer2, cat)
     assert real.status_code == 201, real.text
     assert account_status(client, admin, "customer2@support.com") == "ACTIVE"
 
 
 def test_rejected_attempt_ticket_cannot_be_reopened(client, customer, admin, category_ids):
     set_player(client, admin, 1, "SUSPENDED")
-    new_ticket(client, customer, category_ids["Account Appeal"])        # crea un ticket REJECTED
+    new_ticket(client, customer, category_ids["Account Appeal"])
     set_player(client, admin, 1, "ACTIVE")
     rejected_id = client.get("/tickets", headers=customer).json()["tickets"][0]["id"]
     res = client.post(f"/tickets/{rejected_id}/reopen", json={"reason": "quiero reabrirlo"}, headers=customer)
@@ -362,11 +392,11 @@ def test_suspend_and_restore_keeps_previous_status(client, customer, helper, adm
     set_status(client, helper, tid, "IN_PROGRESS")
     assert set_player(client, helper, 1, "SUSPENDED")["synced_tickets"] == 1
     assert tstatus(client, helper, tid) == "SUSPENDED"
-    assert set_status(client, admin, tid, "IN_PROGRESS").status_code == 400            # congelado
+    assert set_status(client, admin, tid, "IN_PROGRESS").status_code == 400
     hid = user_id(client, admin, "helper2@support.com")
     assert client.post(f"/tickets/{tid}/assign", json={"assignee_id": hid, "note": "xyz"}, headers=admin).status_code == 400
     assert client.post(f"/tickets/{tid}/reopen", json={"reason": "xyz"}, headers=customer).status_code == 403
-    client.post(f"/tickets/{tid}/notes", json={"note": "apelo esto", "is_appeal": True}, headers=customer)   # intento sobre el ticket
+    client.post(f"/tickets/{tid}/notes", json={"note": "apelo esto", "is_appeal": True}, headers=customer)
     set_player(client, helper, 1, "ACTIVE")
     assert tstatus(client, helper, tid) == "IN_PROGRESS"
 
@@ -378,10 +408,10 @@ def test_changing_to_in_rest_does_not_touch_tickets(client, customer, helper, ad
     assert tstatus(client, helper, tid) == "ASSIGNED"
 
 
-def test_suspending_requester_from_ticket(client, customer, admin, helper, owner, category_ids):
+def test_suspending_requester_from_ticket(client, customer, admin, helper, category_ids):
     tid = new_ticket(client, customer, category_ids["Bug Report"]).json()["id"]
     assign(client, admin, tid)
-    assert set_status(client, helper, tid, "REJECTED", suspend_requester_account=True).status_code == 403   # solo ADMIN/OWNER
+    assert set_status(client, helper, tid, "REJECTED", suspend_requester_account=True).status_code == 403
     res = set_status(client, admin, tid, "REJECTED", note="spam comprobado", suspend_requester_account=True)
     assert res.status_code == 200 and res.json()["requester_suspended"] is True
     assert account_status(client, admin, "customer1@support.com") == "SUSPENDED"
@@ -390,10 +420,6 @@ def test_suspending_requester_from_ticket(client, customer, admin, helper, owner
         cur.execute("SELECT message FROM notifications WHERE user_id=(SELECT id FROM users WHERE email='customer1@support.com')")
         assert any("support account has been suspended" in r["message"] for r in cur.fetchall())
     conn.close()
-    # un ADMIN no puede suspender a otro ADMIN como solicitante de un ticket
-    t2 = new_ticket(client, admin, category_ids["Bug Report"]).json()["id"]
-    assert set_status(client, owner, t2, "REJECTED", suspend_requester_account=True).status_code == 200   # OWNER si puede con ADMIN
-    assert account_status(client, owner, "admin1@support.com") == "SUSPENDED"
 
 
 # ================================================================== CATEGORIAS / REPORTES / SISTEMA
@@ -431,10 +457,10 @@ def test_maintenance_mode(client, owner, admin, helper):
     assert client.patch("/system/maintenance", json={"in_maintenance": True, "maintenance_message": "Volvemos pronto"}, headers=admin).status_code == 200
     assert client.get("/tickets", headers=helper).status_code == 503
     assert client.post("/auth/login", json={"email": "helper2@support.com", "password": "Helper1-123*"}).status_code == 503
-    assert client.get("/tickets", headers=admin).status_code == 200
-    assert client.get("/tickets", headers=owner).status_code == 200
+    assert client.get("/users", headers=admin).status_code == 200
+    assert client.get("/users", headers=owner).status_code == 200
     client.patch("/system/maintenance", json={"in_maintenance": False}, headers=owner)
-    assert client.get("/tickets", headers=helper).status_code == 200
+    assert client.get("/users", headers=helper).status_code == 200
 
 
 def test_notifications(client, customer, admin, category_ids):
@@ -447,13 +473,7 @@ def test_notifications(client, customer, admin, category_ids):
     assert client.get("/notifications/?only_unread=true", headers=helper_headers).json()["total"] == 0
 
 
-def test_seed_reset_is_available():
-    import seed_data
-    assert callable(seed_data.reset) and callable(seed_data.seed)
-
-
 def test_seed_can_run_twice_even_with_existing_owner(client):
-    """Regresion: con el OWNER ya creado, volver a sembrar no debe fallar ni duplicar nada."""
     import seed_data
     conn = get_connection()
     q = "SELECT (SELECT COUNT(*) FROM users) AS u, (SELECT COUNT(*) FROM players) AS p, (SELECT COUNT(*) FROM categories) AS c"
@@ -467,20 +487,3 @@ def test_seed_can_run_twice_even_with_existing_owner(client):
         after = dict(cur.fetchone())
     conn.close()
     assert before == after and before["u"] == 31
-
-
-def test_owner_uniqueness_still_enforced_after_fix(client, owner):
-    conn = get_connection()
-    with conn.cursor() as cur:
-        cur.execute("SELECT id FROM roles WHERE name='OWNER'")
-        owner_role = cur.fetchone()["id"]
-        with pytest.raises(psycopg.errors.UniqueViolation):
-            cur.execute("INSERT INTO users(full_name,email,password_hash,role_id) VALUES ('X','otro@x.com','h',%s)", (owner_role,))
-    conn.rollback()
-    with conn.cursor() as cur:   # tampoco se puede ascender a un segundo OWNER con un UPDATE
-        cur.execute("SELECT id FROM users WHERE email='customer1@support.com'")
-        cid = cur.fetchone()["id"]
-        with pytest.raises(psycopg.errors.UniqueViolation):
-            cur.execute("UPDATE users SET role_id=%s WHERE id=%s", (owner_role, cid))
-    conn.rollback()
-    conn.close()

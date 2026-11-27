@@ -5,7 +5,7 @@ import psycopg
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field, StringConstraints
 
-from app.common import ADMIN_ROLES, STAFF_ROLES
+from app.common import STAFF_ROLES
 from app.db import get_connection
 from app.dependencies import get_current_user, hash_password, require_roles, verify_password
 from app.errors import server_error
@@ -224,7 +224,7 @@ def player_status_history(
 @router.post("", status_code=201)
 def create_player(
     payload: PlayerCreate,
-    current_user: dict = Depends(require_roles(*ADMIN_ROLES)),
+    current_user: dict = Depends(require_roles("ADMIN")),
 ):
     conn = get_connection()
     try:

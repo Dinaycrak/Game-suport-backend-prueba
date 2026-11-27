@@ -1,4 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+
 from app.db import get_connection
 from app.dependencies import get_current_user
 from app.errors import server_error
@@ -29,8 +30,6 @@ def list_user_notifications(
             )
             rows = cur.fetchall()
 
-            # Se cuenta aparte para que el numero de no leidas sea real aunque
-            # la lista este recortada por "limit" o filtrada por "only_unread".
             cur.execute(
                 "SELECT COUNT(*) AS c FROM public.notifications WHERE user_id = %s AND is_read = FALSE;",
                 (current_user["id"],),
