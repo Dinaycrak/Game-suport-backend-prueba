@@ -1,11 +1,13 @@
+import time
 from typing import Annotated, Literal
 
+import psycopg
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field, StringConstraints
-import psycopg
 
+from app.common import ADMIN_ROLES, STAFF_ROLES
 from app.db import get_connection
-from app.dependencies import hash_password, require_roles
+from app.dependencies import get_current_user, hash_password, require_roles, verify_password
 from app.errors import server_error
 
 router = APIRouter(prefix="/players", tags=["Players"])
@@ -16,6 +18,24 @@ NICKNAME_PATTERN = r"^@[A-Za-z0-9_]+$"
 
 PlayerStatusFilter = Literal["ACTIVE", "IN_REST", "BLOCKED", "SUSPENDED"]
 
+# Anti fuerza bruta del login de jugador: maximo 5 fallos cada 5 minutos por cuenta de soporte.
+# (En memoria: vale para un solo proceso. Con varios workers habria que moverlo a la base.)
+_FAILED_ATTEMPTS: dict[int, list[float]] = {}
+_MAX_FAILURES = 5
+_WINDOW_SECONDS = 300
+
+
+def _recent_failures(user_id: int) -> list[float]:
+    now = time.monotonic()
+    recent = [t for t in _FAILED_ATTEMPTS.get(user_id, []) if now - t < _WINDOW_SECONDS]
+    _FAILED_ATTEMPTS[user_id] = recent
+    return recent
+
+
+class VerifyCredentials(BaseModel):
+    game_username: str = Field(..., min_length=1, max_length=100)
+    password: str = Field(..., min_length=1, max_length=200)
+
 
 class PlayerCreate(BaseModel):
     player_code: Annotated[str, StringConstraints(pattern=PLAYER_CODE_PATTERN)]
@@ -24,13 +44,55 @@ class PlayerCreate(BaseModel):
     password: str = Field(..., min_length=8, max_length=72)
 
 
+# ---------------------------------------------------------------------------
+# Login secundario: "Get your player code"
+# ---------------------------------------------------------------------------
+@router.post("/verify-credentials")
+def verify_credentials(
+    payload: VerifyCredentials,
+    current_user: dict = Depends(get_current_user),
+):
+    """Valida las credenciales del jugador en el juego y devuelve UNICAMENTE su
+    player_code y su @nickname. Ese codigo es obligatorio para crear tickets."""
+    if len(_recent_failures(current_user["id"])) >= _MAX_FAILURES:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many failed attempts. Try again in a few minutes.",
+        )
+
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT player_code, nickname, password_hash
+                FROM public.players
+                WHERE game_username = %s;
+                """,
+                (payload.game_username.strip(),),
+            )
+            player = cur.fetchone()
+
+        if not player or not verify_password(payload.password, player["password_hash"]):
+            _FAILED_ATTEMPTS.setdefault(current_user["id"], []).append(time.monotonic())
+            raise HTTPException(status_code=401, detail="Invalid game username or password")
+
+        _FAILED_ATTEMPTS.pop(current_user["id"], None)
+        return {"player_code": player["player_code"], "nickname": player["nickname"]}
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Consultas
+# ---------------------------------------------------------------------------
 @router.get("")
 def list_players(
     player_status: PlayerStatusFilter | None = None,
     q: str | None = Query(default=None, min_length=1, max_length=60, description="Busca en codigo, nickname y usuario"),
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
-    current_user: dict = Depends(require_roles("ADMIN", "HELPER")),
+    current_user: dict = Depends(require_roles(*STAFF_ROLES)),
 ):
     where, params = [], []
     if player_status:
@@ -64,11 +126,13 @@ def list_players(
         conn.close()
 
 
-@router.get("/{player_id}")
+@router.get("/{player_code}")
 def get_player(
-    player_id: int,
-    current_user: dict = Depends(require_roles("ADMIN", "HELPER")),
+    player_code: str,
+    current_user: dict = Depends(get_current_user),
 ):
+    """Perfil y estado del jugador. Cualquier usuario autenticado ve lo basico
+    (codigo, nickname, estado y motivo); el staff ve ademas datos internos."""
     conn = get_connection()
     try:
         with conn.cursor() as cur:
@@ -77,13 +141,22 @@ def get_player(
                 SELECT id, player_code, nickname, game_username, player_status,
                        status_reason, created_at, updated_at
                 FROM public.players
-                WHERE id = %s;
+                WHERE player_code = %s;
                 """,
-                (player_id,),
+                (player_code,),
             )
             player = cur.fetchone()
             if not player:
                 raise HTTPException(status_code=404, detail="Player not found")
+
+            basic = {
+                "player_code": player["player_code"],
+                "nickname": player["nickname"],
+                "player_status": player["player_status"],
+                "status_reason": player["status_reason"],
+            }
+            if current_user["role"] not in STAFF_ROLES:
+                return basic
 
             cur.execute(
                 """
@@ -93,17 +166,22 @@ def get_player(
                 GROUP BY current_status
                 ORDER BY current_status;
                 """,
-                (player_id,),
+                (player["id"],),
             )
             tickets_by_status = {row["current_status"]: row["total"] for row in cur.fetchall()}
 
             cur.execute(
                 "SELECT COALESCE(MAX(suspended_appeal_attempts), 0) AS attempts FROM public.tickets WHERE player_id = %s;",
-                (player_id,),
+                (player["id"],),
             )
             attempts = cur.fetchone()["attempts"]
+
         return {
-            **player,
+            **basic,
+            "id": player["id"],
+            "game_username": player["game_username"],
+            "created_at": player["created_at"],
+            "updated_at": player["updated_at"],
             "tickets_by_status": tickets_by_status,
             "suspended_appeal_attempts": attempts,
         }
@@ -111,10 +189,42 @@ def get_player(
         conn.close()
 
 
+@router.get("/{player_code}/status-history")
+def player_status_history(
+    player_code: str,
+    current_user: dict = Depends(require_roles(*STAFF_ROLES)),
+):
+    """Auditoria: todos los cambios de estado del jugador."""
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT id FROM public.players WHERE player_code = %s;", (player_code,))
+            player = cur.fetchone()
+            if not player:
+                raise HTTPException(status_code=404, detail="Player not found")
+            cur.execute(
+                """
+                SELECT h.id, h.previous_status, h.new_status, h.reason, h.changed_at,
+                       h.changed_by_user_id, u.full_name AS changed_by_name
+                FROM public.player_status_history h
+                LEFT JOIN public.users u ON h.changed_by_user_id = u.id
+                WHERE h.player_id = %s
+                ORDER BY h.id DESC;
+                """,
+                (player["id"],),
+            )
+            return {"player_code": player_code, "history": cur.fetchall()}
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Crear jugador (los jugadores normalmente vienen del juego; util para pruebas)
+# ---------------------------------------------------------------------------
 @router.post("", status_code=201)
 def create_player(
     payload: PlayerCreate,
-    current_user: dict = Depends(require_roles("ADMIN")),
+    current_user: dict = Depends(require_roles(*ADMIN_ROLES)),
 ):
     conn = get_connection()
     try:

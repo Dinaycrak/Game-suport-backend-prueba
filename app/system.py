@@ -3,6 +3,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, StringConstraints
 
+from app.common import ADMIN_ROLES
 from app.db import get_connection
 from app.dependencies import require_roles
 from app.errors import server_error
@@ -36,7 +37,7 @@ def get_maintenance():
 @router.patch("/maintenance")
 def update_maintenance(
     payload: MaintenanceUpdate,
-    current_user: dict = Depends(require_roles("ADMIN")),
+    current_user: dict = Depends(require_roles(*ADMIN_ROLES)),
 ):
     """Activa o desactiva el modo mantenimiento. Antes la unica forma era editar
     la tabla system_settings a mano en la base de datos."""

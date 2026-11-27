@@ -1,25 +1,27 @@
 from typing import Annotated, Literal
 
+import psycopg
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field, StringConstraints
-import psycopg
 
+from app.common import ROLE_RANK, create_notification, set_user_status
 from app.db import get_connection
 from app.dependencies import get_current_user, hash_password, require_roles
 from app.errors import server_error
 
 router = APIRouter(prefix="/users", tags=["Users"])
 
-RoleNameType = Literal["ADMIN", "HELPER", "CUSTOMER"]
+RoleFilterType = Literal["OWNER", "ADMIN", "HELPER", "CUSTOMER"]
+# El rol OWNER es unico: no se puede crear ni asignar por la API.
+AssignableRoleType = Literal["ADMIN", "HELPER", "CUSTOMER"]
 AccountStatusType = Literal["ACTIVE", "SUSPENDED"]
 
-# strip_whitespace evita que "   " pase min_length y luego quede vacio.
 Reason = Annotated[str, StringConstraints(strip_whitespace=True, min_length=3, max_length=500)]
 EMAIL_PATTERN = r"^[^@\s]+@[^@\s]+\.[^@\s]+$"
 
 
 class UserRoleUpdate(BaseModel):
-    role_name: RoleNameType
+    role_name: AssignableRoleType
     reason: Reason | None = None
 
 
@@ -34,7 +36,7 @@ class UserCreate(BaseModel):
         str, StringConstraints(strip_whitespace=True, min_length=5, max_length=150, pattern=EMAIL_PATTERN)
     ]
     password: str = Field(..., min_length=8, max_length=72)
-    role_name: RoleNameType = "CUSTOMER"
+    role_name: AssignableRoleType = "CUSTOMER"
 
 
 # ---------------------------------------------------------------------------
@@ -47,7 +49,8 @@ def get_me(current_user: dict = Depends(get_current_user)):
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT u.id, u.full_name, u.email, u.account_status, r.name AS role, u.created_at
+                SELECT u.id, u.full_name, u.email, u.account_status, u.status_reason,
+                       r.name AS role, u.created_at
                 FROM public.users u
                 JOIN public.roles r ON u.role_id = r.id
                 WHERE u.id = %s;
@@ -61,11 +64,11 @@ def get_me(current_user: dict = Depends(get_current_user)):
 
 @router.get("")
 def list_users(
-    role: RoleNameType | None = None,
-    account_status: Literal["ACTIVE", "BLOCKED", "SUSPENDED"] | None = None,
+    role: RoleFilterType | None = None,
+    account_status: AccountStatusType | None = None,
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
-    current_user: dict = Depends(require_roles("ADMIN", "HELPER")),
+    current_user: dict = Depends(require_roles("HELPER", "ADMIN", "OWNER")),
 ):
     where, params = [], []
     if role:
@@ -102,14 +105,49 @@ def list_users(
         conn.close()
 
 
+@router.get("/{user_id}/status-history")
+def user_status_history(
+    user_id: int,
+    current_user: dict = Depends(require_roles("ADMIN", "OWNER")),
+):
+    """Auditoria: todos los cambios de estado de una cuenta (manuales y automaticos)."""
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT id FROM public.users WHERE id = %s;", (user_id,))
+            if not cur.fetchone():
+                raise HTTPException(status_code=404, detail="User not found")
+            cur.execute(
+                """
+                SELECT h.id, h.previous_status, h.new_status, h.reason, h.changed_at,
+                       h.changed_by_user_id, cu.full_name AS changed_by_name
+                FROM public.user_status_history h
+                LEFT JOIN public.users cu ON h.changed_by_user_id = cu.id
+                WHERE h.user_id = %s
+                ORDER BY h.id DESC;
+                """,
+                (user_id,),
+            )
+            return {"user_id": user_id, "history": cur.fetchall()}
+    finally:
+        conn.close()
+
+
 # ---------------------------------------------------------------------------
-# Crear usuario de soporte (antes solo se podia con seed_data.py)
+# Crear usuario de soporte
 # ---------------------------------------------------------------------------
 @router.post("", status_code=201)
 def create_user(
     payload: UserCreate,
-    current_user: dict = Depends(require_roles("ADMIN")),
+    current_user: dict = Depends(require_roles("ADMIN", "OWNER")),
 ):
+    # Cada quien solo crea cuentas de rango menor al suyo.
+    if ROLE_RANK[payload.role_name] >= ROLE_RANK[current_user["role"]]:
+        raise HTTPException(
+            status_code=403,
+            detail=f"{current_user['role']} cannot create {payload.role_name} accounts",
+        )
+
     conn = get_connection()
     try:
         with conn.cursor() as cur:
@@ -148,42 +186,32 @@ def create_user(
 
 
 # ---------------------------------------------------------------------------
-# Cambiar rol
+# Cambiar rol (solo OWNER)
 # ---------------------------------------------------------------------------
 @router.patch("/{user_id}/role")
 def update_user_role(
     user_id: int,
     payload: UserRoleUpdate,
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_roles("OWNER")),
 ):
-    if current_user["role"] != "ADMIN":
-        raise HTTPException(status_code=403, detail="Only ADMIN can update user roles")
-
-    # Evita que el unico ADMIN se quite el rol a si mismo y deje el sistema sin administrador.
     if user_id == current_user["id"]:
         raise HTTPException(status_code=400, detail="You cannot change your own role")
 
     conn = get_connection()
     try:
         with conn.cursor() as cur:
-            cur.execute(
-                """
-                SELECT id, name
-                FROM public.roles
-                WHERE UPPER(name) = UPPER(%s);
-                """,
-                (payload.role_name,),
-            )
+            cur.execute("SELECT id, name FROM public.roles WHERE name = %s;", (payload.role_name,))
             role_row = cur.fetchone()
             if not role_row:
                 raise HTTPException(status_code=400, detail="Invalid role name")
 
             cur.execute(
                 """
-                SELECT u.id, u.full_name, u.email, u.account_status, u.role_id, r.name AS current_role
+                SELECT u.id, u.account_status, r.name AS current_role
                 FROM public.users u
                 JOIN public.roles r ON u.role_id = r.id
-                WHERE u.id = %s;
+                WHERE u.id = %s
+                FOR UPDATE OF u;
                 """,
                 (user_id,),
             )
@@ -191,6 +219,8 @@ def update_user_role(
             if not user_row:
                 raise HTTPException(status_code=404, detail="User not found")
 
+            if user_row["current_role"] == "OWNER":
+                raise HTTPException(status_code=403, detail="The OWNER account cannot be modified")
             if user_row["current_role"] == role_row["name"]:
                 raise HTTPException(
                     status_code=400,
@@ -208,16 +238,11 @@ def update_user_role(
             )
             updated_user = cur.fetchone()
 
-            notification_msg = (
-                f"Your support role was updated from {user_row['current_role']} "
-                f"to {role_row['name']}."
-            )
-            cur.execute(
-                """
-                INSERT INTO public.notifications (user_id, ticket_id, message, is_read)
-                VALUES (%s, NULL, %s, false);
-                """,
-                (user_id, notification_msg[:255]),
+            create_notification(
+                cur,
+                user_id,
+                None,
+                f"Your support role was updated from {user_row['current_role']} to {role_row['name']}.",
             )
 
         conn.commit()
@@ -238,87 +263,79 @@ def update_user_role(
 
 
 # ---------------------------------------------------------------------------
-# Cambiar estado de la cuenta
+# Cambiar estado de la cuenta (respetando la jerarquia)
 # ---------------------------------------------------------------------------
 @router.patch("/{user_id}/status")
 def update_user_status(
     user_id: int,
     payload: UserStatusUpdate,
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_roles("HELPER", "ADMIN", "OWNER")),
 ):
     actor_role = current_user["role"]
-    if actor_role not in ("ADMIN", "HELPER"):
-        raise HTTPException(status_code=403, detail="Insufficient permissions to update user status")
 
-    # Nadie debe poder suspender su propia cuenta (un ADMIN se auto-bloquearia).
-    if user_id == current_user["id"] and payload.account_status != "ACTIVE":
-        raise HTTPException(status_code=400, detail="You cannot suspend your own account")
+    if user_id == current_user["id"]:
+        raise HTTPException(status_code=400, detail="You cannot change the status of your own account")
 
     conn = get_connection()
     try:
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT u.id, u.full_name, u.email, u.account_status, u.status_reason, r.name AS target_role
+                SELECT u.id, u.account_status, r.name AS target_role
                 FROM public.users u
                 JOIN public.roles r ON u.role_id = r.id
                 WHERE u.id = %s;
                 """,
                 (user_id,),
             )
-            target_user = cur.fetchone()
-            if not target_user:
+            target = cur.fetchone()
+            if not target:
                 raise HTTPException(status_code=404, detail="User not found")
 
             if actor_role == "HELPER":
+                # HELPER: solo reactivar cuentas CUSTOMER.
                 if payload.account_status != "ACTIVE":
-                    raise HTTPException(
-                        status_code=403,
-                        detail="HELPER can only set account status to ACTIVE",
-                    )
-                if target_user["target_role"] != "CUSTOMER":
-                    raise HTTPException(
-                        status_code=403,
-                        detail="HELPER can only activate CUSTOMER accounts",
-                    )
+                    raise HTTPException(status_code=403, detail="HELPER can only set account status to ACTIVE")
+                if target["target_role"] != "CUSTOMER":
+                    raise HTTPException(status_code=403, detail="HELPER can only activate CUSTOMER accounts")
+            elif ROLE_RANK[target["target_role"]] >= ROLE_RANK[actor_role]:
+                # ADMIN gestiona HELPER y CUSTOMER; OWNER gestiona a todos los demas.
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"{actor_role} cannot change the status of {target['target_role']} accounts",
+                )
 
-            next_reason = (
-                None
-                if payload.account_status == "ACTIVE"
-                else (payload.status_reason or "Account suspended.")
+            if target["account_status"] == payload.account_status:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Account is already {payload.account_status}",
+                )
+
+            reason = payload.status_reason or (
+                "Account reactivated." if payload.account_status == "ACTIVE" else "Account suspended."
             )
+            previous = set_user_status(cur, user_id, payload.account_status, reason, current_user["id"])
 
             cur.execute(
                 """
-                UPDATE public.users
-                SET account_status = %s,
-                    status_reason = %s
-                WHERE id = %s
-                RETURNING id, full_name, email, account_status, status_reason, created_at;
+                SELECT id, full_name, email, account_status, status_reason, created_at
+                FROM public.users WHERE id = %s;
                 """,
-                (payload.account_status, next_reason, user_id),
+                (user_id,),
             )
             updated_user = cur.fetchone()
 
-            msg = (
+            create_notification(
+                cur,
+                user_id,
+                None,
                 "Your support account has been activated."
                 if payload.account_status == "ACTIVE"
-                else f"Your support account has been suspended. Reason: {next_reason}"
-            )
-            cur.execute(
-                """
-                INSERT INTO public.notifications (user_id, ticket_id, message, is_read)
-                VALUES (%s, NULL, %s, false);
-                """,
-                (user_id, msg[:255]),
+                else f"Your support account has been suspended. Reason: {reason}",
             )
 
         conn.commit()
-        return {
-            **updated_user,
-            "role": target_user["target_role"],
-            "previous_status": target_user["account_status"],
-        }
+        return {**updated_user, "role": target["target_role"], "previous_status": previous}
     except HTTPException:
         conn.rollback()
         raise

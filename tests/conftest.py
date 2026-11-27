@@ -25,7 +25,10 @@ from app.db import get_connection  # noqa: E402
 from app.main import app  # noqa: E402
 import seed_data  # noqa: E402
 
-TABLES = "notifications, ticket_history, tickets, players, users, categories, roles, system_settings"
+TABLES = (
+    "notifications, ticket_history, tickets, player_status_history, players, "
+    "user_status_history, users, categories, roles, system_settings"
+)
 
 
 @pytest.fixture(autouse=True)
@@ -36,6 +39,9 @@ def fresh_database():
     conn.commit()
     conn.close()
     seed_data.seed()
+    # el contador anti fuerza bruta vive en memoria: se reinicia entre pruebas
+    from app import players
+    players._FAILED_ATTEMPTS.clear()
     yield
 
 
@@ -48,6 +54,11 @@ def _login(client, email, password):
     res = client.post("/auth/login", json={"email": email, "password": password})
     assert res.status_code == 200, res.text
     return {"Authorization": f"Bearer {res.json()['access_token']}"}
+
+
+@pytest.fixture()
+def owner(client):
+    return _login(client, "owner1@support.com", "Owner1-123*")
 
 
 @pytest.fixture()

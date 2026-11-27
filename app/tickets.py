@@ -1,54 +1,59 @@
 from typing import Annotated, Literal
-from uuid import uuid4
+
+import psycopg
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field, StringConstraints
-import psycopg
 
+from app.common import (
+    ADMIN_ROLES,
+    MAX_ACTIVE_TICKETS_PER_HELPER,
+    ROLE_RANK,
+    STAFF_ROLES,
+    create_notification,
+    set_user_status,
+)
 from app.db import get_connection
-from app.dependencies import get_current_user
+from app.dependencies import get_current_user, require_roles
 from app.errors import server_error
 
 router = APIRouter(prefix="/tickets", tags=["Tickets"])
 
 PriorityType = Literal["LOW", "MEDIUM", "HIGH", "CRITICAL"]
-# SUSPENDED ya no se puede poner a mano: es un estado que maneja el sistema
-# cuando el jugador pasa a SUSPENDED (y lo restaura cuando deja de estarlo).
-StaffStatusType = Literal[
-    "ASSIGNED",
-    "IN_PROGRESS",
-    "RESOLVED",
-    "REJECTED",
-    "CLOSED",
-]
+# SUSPENDED y REOPENED no se piden a mano: SUSPENDED lo maneja el sistema segun el estado
+# del jugador y REOPENED nace de POST /tickets/{id}/reopen. ASSIGNED nace de /assign.
+StaffStatusType = Literal["IN_PROGRESS", "RESOLVED", "REJECTED", "CLOSED"]
 PlayerStatusType = Literal["ACTIVE", "IN_REST", "BLOCKED", "SUSPENDED"]
 TicketStatusType = Literal[
     "REGISTERED", "ASSIGNED", "IN_PROGRESS", "RESOLVED",
     "CLOSED", "REJECTED", "REOPENED", "SUSPENDED",
 ]
 
-# Transiciones permitidas cuando HELPER/ADMIN cambian el estado a mano.
-# Reabrir se hace SOLO por /reopen (que cuenta las reaperturas, maximo 3).
+# Transiciones permitidas en PATCH /tickets/{id}/status.
 ALLOWED_TRANSITIONS: dict[str, set[str]] = {
-    "REGISTERED": {"ASSIGNED", "IN_PROGRESS", "REJECTED"},
+    "REGISTERED": {"REJECTED"},
     "ASSIGNED": {"IN_PROGRESS", "RESOLVED", "REJECTED", "CLOSED"},
-    "REOPENED": {"ASSIGNED", "IN_PROGRESS", "RESOLVED", "REJECTED", "CLOSED"},
     "IN_PROGRESS": {"RESOLVED", "REJECTED", "CLOSED"},
+    "REOPENED": {"IN_PROGRESS", "RESOLVED", "REJECTED", "CLOSED"},
     "RESOLVED": {"CLOSED"},
-    "CLOSED": set(),
-    "REJECTED": set(),
-    "SUSPENDED": set(),
+    "REJECTED": {"CLOSED"},
+    "CLOSED": set(),      # cierre definitivo: unico estado que libera el cupo del HELPER
+    "SUSPENDED": set(),   # congelado por la sancion del jugador
 }
 
-# Estados en los que NO se puede asignar un ticket (estan terminados o congelados).
-NON_ASSIGNABLE_STATUSES = ("RESOLVED", "CLOSED", "REJECTED", "SUSPENDED")
+# Estados en los que NO se puede asignar un ticket (terminados o congelados).
+NON_ASSIGNABLE_STATUSES = ("RESOLVED", "REJECTED", "CLOSED", "SUSPENDED")
 
-# Prefijo comun de las notas que genera el sistema al rechazar un intento de
-# apelacion sobre un jugador suspendido. Se usa para NO contarlas como
-# "apelacion real" en la regla de apelacion duplicada.
+# Estados desde los que el solicitante puede pedir una reapertura.
+REOPENABLE_STATUSES = ("RESOLVED", "REJECTED")
+MAX_REOPENS = 3
+MAX_SUSPENDED_APPEAL_ATTEMPTS = 3
+
+# Prefijo de las notas que genera el sistema al rechazar un intento de apelacion sobre un
+# jugador suspendido. Esos eventos NO cuentan como "apelacion real" en la regla del duplicado.
 REJECTED_APPEAL_PREFIX = "Rejected appeal attempt"
 
-# strip_whitespace: "   " (3 espacios) ya no pasa min_length=3 para luego quedar vacio
-# y romper el CHECK de ticket_history.reason_or_note (error 500).
+# strip_whitespace: "   " ya no pasa min_length para luego quedar vacio y romper el CHECK de
+# ticket_history.reason_or_note (que antes terminaba en error 500).
 Title = Annotated[str, StringConstraints(strip_whitespace=True, min_length=3, max_length=150)]
 Description = Annotated[str, StringConstraints(strip_whitespace=True, min_length=5, max_length=4000)]
 Note = Annotated[str, StringConstraints(strip_whitespace=True, min_length=3, max_length=1000)]
@@ -57,15 +62,13 @@ Note = Annotated[str, StringConstraints(strip_whitespace=True, min_length=3, max
 class TicketCreate(BaseModel):
     title: Title
     description: Description
-    priority: PriorityType = "MEDIUM"
     category_id: int = Field(..., gt=0)
     player_code: str = Field(..., min_length=10, max_length=10)
-    is_appeal: bool = False
-    is_activation: bool = False
+    priority: PriorityType = "MEDIUM"
 
 
 class TicketAssign(BaseModel):
-    assignee_id: int | None = Field(default=None, gt=0)
+    assignee_id: int = Field(..., gt=0)
     note: Note
 
 
@@ -81,6 +84,7 @@ class TicketReopen(BaseModel):
 class TicketStatusUpdate(BaseModel):
     new_status: StaffStatusType
     reason_or_note: Note
+    final_resolution: Note | None = None
     suspend_requester_account: bool = False
     suspension_reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=3, max_length=500)] | None = None
 
@@ -90,27 +94,62 @@ class PlayerStatusUpdate(BaseModel):
     status_reason: Note
 
 
-def _create_notification(
+TICKET_COLUMNS = """
+    id, code, title, description, priority, current_status, final_resolution,
+    requester_id, assignee_id, category_id, player_id, reopen_count,
+    suspended_appeal_attempts, created_at, updated_at
+"""
+
+
+# ===========================================================================
+# Helpers internos
+# ===========================================================================
+def _insert_ticket(
     cur: psycopg.Cursor,
-    user_id: int,
-    ticket_id: int | None,
-    message: str,
+    *,
+    title: str,
+    description: str,
+    priority: str,
+    status: str,
+    final_resolution: str | None,
+    requester_id: int,
+    category_id: int,
+    player_id: int,
+    attempts: int = 0,
+) -> dict:
+    """Inserta un ticket SIN la columna code: el trigger de la base la genera como TCK-XXXXX."""
+    cur.execute(
+        f"""
+        INSERT INTO public.tickets (
+            title, description, priority, current_status, final_resolution,
+            requester_id, category_id, player_id, reopen_count, suspended_appeal_attempts
+        )
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 0, %s)
+        RETURNING {TICKET_COLUMNS};
+        """,
+        (title, description, priority, status, final_resolution,
+         requester_id, category_id, player_id, attempts),
+    )
+    return cur.fetchone()
+
+
+def _add_history(
+    cur: psycopg.Cursor,
+    ticket_id: int,
+    actor_id: int,
+    event_type: str,
+    previous_status: str | None,
+    new_status: str,
+    note: str,
 ) -> None:
     cur.execute(
         """
-        INSERT INTO public.notifications (user_id, ticket_id, message, is_read)
-        VALUES (%s, %s, %s, false);
+        INSERT INTO public.ticket_history
+            (ticket_id, actor_id, event_type, previous_status, new_status, reason_or_note)
+        VALUES (%s, %s, %s, %s, %s, %s);
         """,
-        (user_id, ticket_id, message[:255]),
+        (ticket_id, actor_id, event_type, previous_status, new_status, note),
     )
-
-
-def _is_appeal_request(category_name: str, is_appeal_flag: bool) -> bool:
-    return is_appeal_flag or "appeal" in category_name.strip().lower()
-
-
-def _is_activation_request(category_name: str, is_activation_flag: bool) -> bool:
-    return is_activation_flag or "activation" in category_name.strip().lower()
 
 
 def _player_already_appealed(cur: psycopg.Cursor, player_id: int) -> bool:
@@ -129,185 +168,129 @@ def _player_already_appealed(cur: psycopg.Cursor, player_id: int) -> bool:
     return cur.fetchone() is not None
 
 
-def _get_current_suspended_appeal_attempts(cur: psycopg.Cursor, player_id: int) -> int:
+def _current_suspended_attempts(cur: psycopg.Cursor, player_id: int) -> int:
     cur.execute(
-        """
-        SELECT COALESCE(MAX(suspended_appeal_attempts), 0) AS max_attempts
-        FROM public.tickets
-        WHERE player_id = %s;
-        """,
+        "SELECT COALESCE(MAX(suspended_appeal_attempts), 0) AS n FROM public.tickets WHERE player_id = %s;",
         (player_id,),
     )
-    row = cur.fetchone()
-    return int(row["max_attempts"]) if row else 0
+    return int(cur.fetchone()["n"])
 
 
-def _generate_unique_ticket_code(cur: psycopg.Cursor, base_id: int) -> str:
-    candidate = base_id
-    while True:
-        code = f"TCK-{candidate:05d}"
-        cur.execute("SELECT 1 FROM public.tickets WHERE code = %s LIMIT 1;", (code,))
-        if cur.fetchone() is None:
-            return code
-        candidate += 1
-
-
-def _record_suspended_appeal_attempt(
+def _record_rejected_appeal_attempt(
     cur: psycopg.Cursor,
     actor_id: int,
     category_id: int,
-    player_id: int,
-    player_code: str,
+    player: dict,
     title: str,
     description: str,
     existing_ticket_id: int | None = None,
 ) -> int:
-    current_max = _get_current_suspended_appeal_attempts(cur, player_id)
-    next_attempt = current_max + 1
+    """Registra un intento de apelacion RECHAZADO sobre un jugador SUSPENDED y devuelve
+    el numero de intento (1, 2 o 3). El contador se mantiene igual en todos los tickets del jugador."""
+    # El contador es por jugador (compartido por todas las cuentas de soporte) y la base solo
+    # admite 0..3, asi que se topa en 3: con 3 la cuenta que intenta ya queda suspendida.
+    attempt = min(_current_suspended_attempts(cur, player["id"]) + 1, MAX_SUSPENDED_APPEAL_ATTEMPTS)
 
     if existing_ticket_id is not None:
-        cur.execute(
-            """
-            UPDATE public.tickets
-            SET suspended_appeal_attempts = %s,
-                updated_at = CURRENT_TIMESTAMP
-            WHERE id = %s;
-            """,
-            (next_attempt, existing_ticket_id),
+        ticket_id = existing_ticket_id
+        _add_history(
+            cur, ticket_id, actor_id, "APPEAL", "SUSPENDED", "SUSPENDED",
+            f"{REJECTED_APPEAL_PREFIX} ({attempt}/3) for suspended player {player['player_code']}: {description.strip()}",
         )
-        cur.execute(
-            """
-            UPDATE public.tickets
-            SET suspended_appeal_attempts = %s
-            WHERE player_id = %s;
-            """,
-            (next_attempt, player_id),
+    else:
+        ticket = _insert_ticket(
+            cur,
+            title=title,
+            description=description,
+            priority="LOW",
+            status="REJECTED",
+            final_resolution=f"Rejected suspended player appeal attempt ({attempt}/3).",
+            requester_id=actor_id,
+            category_id=category_id,
+            player_id=player["id"],
+            attempts=attempt,
         )
-        cur.execute(
-            """
-            INSERT INTO public.ticket_history (
-                ticket_id, actor_id, event_type, previous_status, new_status, reason_or_note
-            )
-            VALUES (%s, %s, 'APPEAL', 'SUSPENDED', 'SUSPENDED', %s);
-            """,
-            (
-                existing_ticket_id,
-                actor_id,
-                f"{REJECTED_APPEAL_PREFIX} ({next_attempt}/3) for suspended player {player_code}: {description.strip()}",
-            ),
+        ticket_id = ticket["id"]
+        _add_history(
+            cur, ticket_id, actor_id, "APPEAL", None, "REJECTED",
+            f"{REJECTED_APPEAL_PREFIX} ({attempt}/3) for suspended player {player['player_code']}.",
         )
-        return next_attempt
 
-    temp_code = f"TMP-{uuid4().hex[:12]}"
-    cur.execute(
-        """
-        INSERT INTO public.tickets (
-            code, title, description, priority, current_status, final_resolution,
-            requester_id, category_id, player_id, reopen_count, suspended_appeal_attempts
-        )
-        VALUES (%s, %s, %s, 'LOW', 'REJECTED', %s, %s, %s, %s, 0, %s)
-        RETURNING id;
-        """,
-        (
-            temp_code,
-            title.strip(),
-            description.strip(),
-            f"Rejected suspended player appeal attempt ({next_attempt}/3).",
-            actor_id,
-            category_id,
-            player_id,
-            next_attempt,
-        ),
-    )
-    inserted_id = cur.fetchone()["id"]
-    final_code = _generate_unique_ticket_code(cur, inserted_id)
-
-    cur.execute(
-        """
-        UPDATE public.tickets
-        SET code = %s,
-            suspended_appeal_attempts = %s,
-            updated_at = CURRENT_TIMESTAMP
-        WHERE id = %s;
-        """,
-        (final_code, next_attempt, inserted_id),
-    )
     cur.execute(
         """
         UPDATE public.tickets
         SET suspended_appeal_attempts = %s
         WHERE player_id = %s;
         """,
-        (next_attempt, player_id),
+        (attempt, player["id"]),
     )
+    return attempt
 
-    cur.execute(
-        """
-        INSERT INTO public.ticket_history (
-            ticket_id, actor_id, event_type, previous_status, new_status, reason_or_note
+
+def _suspend_support_account(
+    conn: psycopg.Connection,
+    cur: psycopg.Cursor,
+    user_id: int,
+    reason: str,
+    notification: str,
+) -> None:
+    """Sancion automatica: suspende la cuenta de soporte, deja rastro en
+    user_status_history (changed_by = NULL, o sea el sistema) y CONFIRMA la transaccion
+    para que la sancion persista aunque la peticion termine con 403."""
+    set_user_status(cur, user_id, "SUSPENDED", reason, None)
+    create_notification(cur, user_id, None, notification)
+    conn.commit()
+
+
+def _handle_appeal_rules(
+    conn: psycopg.Connection,
+    cur: psycopg.Cursor,
+    *,
+    actor_id: int,
+    player: dict,
+    category_id: int,
+    title: str,
+    description: str,
+    existing_ticket_id: int | None,
+) -> None:
+    """Reglas de apelacion segun el estado del jugador. Lanza HTTPException(403) cuando
+    la apelacion no procede; si no lanza nada, la apelacion es valida."""
+    status = player["player_status"]
+    code = player["player_code"]
+
+    if status == "SUSPENDED":
+        attempt = _record_rejected_appeal_attempt(
+            cur, actor_id, category_id, player, title, description, existing_ticket_id
         )
-        VALUES (%s, %s, 'APPEAL', NULL, 'REJECTED', %s);
-        """,
-        (
-            inserted_id,
-            actor_id,
-            f"{REJECTED_APPEAL_PREFIX} ({next_attempt}/3) for suspended player {player_code}.",
-        ),
-    )
-    return next_attempt
+        if attempt >= MAX_SUSPENDED_APPEAL_ATTEMPTS:
+            _suspend_support_account(
+                conn, cur, actor_id,
+                f"Attempted a third appeal for suspended player {code} after two previous rejected attempts.",
+                f"Support account suspended: 3rd appeal attempted for suspended player {code}.",
+            )
+            raise HTTPException(
+                status_code=403,
+                detail="Third appeal attempt for a suspended player rejected. Your support account has been suspended.",
+            )
+        conn.commit()
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                f"Suspended players cannot be appealed. Appeal attempt rejected "
+                f"({attempt}/3 before support account suspension)."
+            ),
+        )
 
-
-def _suspend_support_account_for_duplicate_appeal(
-    conn: psycopg.Connection,
-    cur: psycopg.Cursor,
-    user_id: int,
-    player_code: str,
-) -> None:
-    reason = f"Attempted a second appeal for player {player_code} after it was already appealed."
-    cur.execute(
-        """
-        UPDATE public.users
-        SET account_status = 'SUSPENDED',
-            status_reason = %s
-        WHERE id = %s;
-        """,
-        (reason, user_id),
-    )
-    _create_notification(
-        cur,
-        user_id,
-        None,
-        f"Support account suspended: duplicate appeal attempted for player {player_code}.",
-    )
-    conn.commit()
-
-
-def _suspend_support_account_for_third_suspended_appeal(
-    conn: psycopg.Connection,
-    cur: psycopg.Cursor,
-    user_id: int,
-    player_code: str,
-) -> None:
-    reason = (
-        f"Attempted a third appeal for suspended player {player_code} "
-        "after two previous rejected attempts."
-    )
-    cur.execute(
-        """
-        UPDATE public.users
-        SET account_status = 'SUSPENDED',
-            status_reason = %s
-        WHERE id = %s;
-        """,
-        (reason, user_id),
-    )
-    _create_notification(
-        cur,
-        user_id,
-        None,
-        f"Support account suspended: 3rd appeal attempted for suspended player {player_code}.",
-    )
-    conn.commit()
+    if _player_already_appealed(cur, player["id"]):
+        _suspend_support_account(
+            conn, cur, actor_id,
+            f"Attempted a second appeal for player {code} after it was already appealed.",
+            f"Support account suspended: duplicate appeal attempted for player {code}.",
+        )
+        raise HTTPException(
+            status_code=403,
+            detail="This player ban/block has already been appealed. Your support account has been suspended.",
+        )
 
 
 def _sync_tickets_with_player_status(
@@ -315,116 +298,68 @@ def _sync_tickets_with_player_status(
     actor_id: int,
     player_id: int,
     nickname: str,
-    new_player_status: PlayerStatusType,
+    new_player_status: str,
     status_reason: str,
 ) -> int:
-    affected_count = 0
+    """Se llama SOLO al entrar o salir de SUSPENDED.
+    Entrar: todos los tickets del jugador pasan a SUSPENDED (se guarda el estado previo en el historial).
+    Salir: vuelven a su estado previo y se reinicia el contador de intentos de apelacion."""
+    affected = 0
 
     if new_player_status == "SUSPENDED":
         cur.execute(
-            """
-            SELECT id, current_status
-            FROM public.tickets
-            WHERE player_id = %s
-              AND current_status <> 'SUSPENDED';
-            """,
+            "SELECT id, current_status FROM public.tickets WHERE player_id = %s AND current_status <> 'SUSPENDED';",
             (player_id,),
         )
-        tickets_to_suspend = cur.fetchall()
-        for t in tickets_to_suspend:
-            prev_status = t["current_status"]
+        for t in cur.fetchall():
             cur.execute(
-                """
-                UPDATE public.tickets
-                SET current_status = 'SUSPENDED',
-                    updated_at = CURRENT_TIMESTAMP
-                WHERE id = %s;
-                """,
+                "UPDATE public.tickets SET current_status = 'SUSPENDED', updated_at = CURRENT_TIMESTAMP WHERE id = %s;",
                 (t["id"],),
             )
-            cur.execute(
-                """
-                INSERT INTO public.ticket_history (
-                    ticket_id, actor_id, event_type, previous_status, new_status, reason_or_note
-                )
-                VALUES (%s, %s, 'STATUS_CHANGE', %s, 'SUSPENDED', %s);
-                """,
-                (
-                    t["id"],
-                    actor_id,
-                    prev_status,
-                    f"Ticket set to SUSPENDED because player {nickname} was suspended: {status_reason}",
-                ),
+            _add_history(
+                cur, t["id"], actor_id, "STATUS_CHANGE", t["current_status"], "SUSPENDED",
+                f"Ticket set to SUSPENDED because player {nickname} was suspended: {status_reason}",
             )
-            affected_count += 1
-    else:
+            affected += 1
+        return affected
+
+    cur.execute("UPDATE public.tickets SET suspended_appeal_attempts = 0 WHERE player_id = %s;", (player_id,))
+    cur.execute(
+        "SELECT id FROM public.tickets WHERE player_id = %s AND current_status = 'SUSPENDED';",
+        (player_id,),
+    )
+    for t in cur.fetchall():
         cur.execute(
             """
-            UPDATE public.tickets
-            SET suspended_appeal_attempts = 0
-            WHERE player_id = %s;
+            SELECT previous_status
+            FROM public.ticket_history
+            WHERE ticket_id = %s
+              AND new_status = 'SUSPENDED'
+              AND previous_status IS NOT NULL
+              AND previous_status <> 'SUSPENDED'
+            ORDER BY id DESC
+            LIMIT 1;
             """,
-            (player_id,),
+            (t["id"],),
         )
-
+        prev_row = cur.fetchone()
+        restored = prev_row["previous_status"] if prev_row else "REGISTERED"
         cur.execute(
-            """
-            SELECT id
-            FROM public.tickets
-            WHERE player_id = %s
-              AND current_status = 'SUSPENDED';
-            """,
-            (player_id,),
+            "UPDATE public.tickets SET current_status = %s, updated_at = CURRENT_TIMESTAMP WHERE id = %s;",
+            (restored, t["id"]),
         )
-        tickets_to_restore = cur.fetchall()
-        for t in tickets_to_restore:
-            cur.execute(
-                """
-                SELECT previous_status
-                FROM public.ticket_history
-                WHERE ticket_id = %s
-                  AND new_status = 'SUSPENDED'
-                  AND previous_status IS NOT NULL
-                  AND previous_status <> 'SUSPENDED'
-                ORDER BY id DESC
-                LIMIT 1;
-                """,
-                (t["id"],),
-            )
-            prev_row = cur.fetchone()
-            restored_status = prev_row["previous_status"] if prev_row else "REGISTERED"
-            if restored_status == "SUSPENDED":
-                restored_status = "REGISTERED"
-
-            cur.execute(
-                """
-                UPDATE public.tickets
-                SET current_status = %s,
-                    updated_at = CURRENT_TIMESTAMP
-                WHERE id = %s;
-                """,
-                (restored_status, t["id"]),
-            )
-            cur.execute(
-                """
-                INSERT INTO public.ticket_history (
-                    ticket_id, actor_id, event_type, previous_status, new_status, reason_or_note
-                )
-                VALUES (%s, %s, 'STATUS_CHANGE', 'SUSPENDED', %s, %s);
-                """,
-                (
-                    t["id"],
-                    actor_id,
-                    restored_status,
-                    f"Ticket restored from SUSPENDED to {restored_status} after player {nickname} changed status to {new_player_status}.",
-                ),
-            )
-            affected_count += 1
-
-    return affected_count
+        _add_history(
+            cur, t["id"], actor_id, "STATUS_CHANGE", "SUSPENDED", restored,
+            f"Ticket restored from SUSPENDED to {restored} after player {nickname} changed status to {new_player_status}.",
+        )
+        affected += 1
+    return affected
 
 
-@router.post("")
+# ===========================================================================
+# Crear ticket
+# ===========================================================================
+@router.post("", status_code=201)
 def create_ticket(
     payload: TicketCreate,
     current_user: dict = Depends(get_current_user),
@@ -433,17 +368,14 @@ def create_ticket(
     try:
         with conn.cursor() as cur:
             cur.execute(
-                """
-                SELECT id, name, is_active
-                FROM public.categories
-                WHERE id = %s;
-                """,
+                "SELECT id, name, is_active, is_appeal, is_activation FROM public.categories WHERE id = %s;",
                 (payload.category_id,),
             )
             category = cur.fetchone()
             if not category or not category["is_active"]:
                 raise HTTPException(status_code=400, detail="Invalid or inactive category")
 
+            # FOR UPDATE: serializa las peticiones sobre el mismo jugador (evita dos apelaciones simultaneas).
             cur.execute(
                 """
                 SELECT id, player_code, nickname, player_status
@@ -457,126 +389,58 @@ def create_ticket(
             if not player:
                 raise HTTPException(status_code=404, detail="Player not found for the given player_code")
 
-            is_appeal = _is_appeal_request(category["name"], payload.is_appeal)
-            is_activation = _is_activation_request(category["name"], payload.is_activation)
+            # El TIPO de peticion lo define la categoria (is_appeal / is_activation),
+            # no lo que diga el cliente.
+            is_appeal = category["is_appeal"]
+            is_activation = category["is_activation"]
+            status = player["player_status"]
 
-            if player["player_status"] == "IN_REST" and not is_activation:
+            if status == "IN_REST" and not is_activation:
                 raise HTTPException(
                     status_code=403,
-                    detail="Players in IN_REST can only submit activation tickets.",
+                    detail="Players in IN_REST can only submit activation requests.",
                 )
-
-            if player["player_status"] == "SUSPENDED":
-                if is_appeal:
-                    attempt_num = _record_suspended_appeal_attempt(
-                        cur,
-                        current_user["id"],
-                        category["id"],
-                        player["id"],
-                        player["player_code"],
-                        payload.title,
-                        payload.description,
-                        existing_ticket_id=None,
-                    )
-                    if attempt_num >= 3:
-                        _suspend_support_account_for_third_suspended_appeal(
-                            conn,
-                            cur,
-                            current_user["id"],
-                            player["player_code"],
-                        )
-                        raise HTTPException(
-                            status_code=403,
-                            detail=(
-                                "Third appeal attempt for a suspended player rejected. "
-                                "Your support account has been suspended."
-                            ),
-                        )
-
-                    conn.commit()
-                    raise HTTPException(
-                        status_code=403,
-                        detail=(
-                            f"Suspended players cannot be appealed. Appeal attempt rejected "
-                            f"({attempt_num}/3 before support account suspension)."
-                        ),
-                    )
-
+            if is_activation and status != "IN_REST":
                 raise HTTPException(
                     status_code=403,
-                    detail="Suspended players cannot submit tickets or appeals.",
+                    detail="Activation requests are only allowed for players in IN_REST status.",
                 )
-
-            if is_appeal and _player_already_appealed(cur, player["id"]):
-                _suspend_support_account_for_duplicate_appeal(
-                    conn,
-                    cur,
-                    current_user["id"],
-                    player["player_code"],
-                )
+            if status == "SUSPENDED" and not is_appeal:
                 raise HTTPException(
                     status_code=403,
-                    detail="This player ban/block has already been appealed. Your support account has been suspended.",
+                    detail="Suspended players can only submit appeal requests.",
                 )
 
-            temp_code = f"TMP-{uuid4().hex[:12]}"
-            cur.execute(
-                """
-                INSERT INTO public.tickets (
-                    code, title, description, priority, current_status,
-                    requester_id, category_id, player_id, reopen_count, suspended_appeal_attempts
+            if is_appeal:
+                _handle_appeal_rules(
+                    conn, cur,
+                    actor_id=current_user["id"],
+                    player=player,
+                    category_id=category["id"],
+                    title=payload.title,
+                    description=payload.description,
+                    existing_ticket_id=None,
                 )
-                VALUES (%s, %s, %s, %s, 'REGISTERED', %s, %s, %s, 0, 0)
-                RETURNING id;
-                """,
-                (
-                    temp_code,
-                    payload.title.strip(),
-                    payload.description.strip(),
-                    payload.priority,
-                    current_user["id"],
-                    category["id"],
-                    player["id"],
-                ),
-            )
-            inserted_id = cur.fetchone()["id"]
-            final_code = _generate_unique_ticket_code(cur, inserted_id)
 
-            cur.execute(
-                """
-                UPDATE public.tickets
-                SET code = %s,
-                    updated_at = CURRENT_TIMESTAMP
-                WHERE id = %s
-                RETURNING id, code, title, description, priority, current_status,
-                          final_resolution, requester_id, assignee_id, category_id,
-                          player_id, reopen_count, suspended_appeal_attempts,
-                          created_at, updated_at;
-                """,
-                (final_code, inserted_id),
-            )
-            ticket = cur.fetchone()
-
-            initial_event_type = "APPEAL" if is_appeal else "CREATION"
-            cur.execute(
-                """
-                INSERT INTO public.ticket_history (
-                    ticket_id, actor_id, event_type, previous_status, new_status, reason_or_note
-                )
-                VALUES (%s, %s, %s, NULL, 'REGISTERED', %s);
-                """,
-                (
-                    ticket["id"],
-                    current_user["id"],
-                    initial_event_type,
-                    f"Ticket created for {player['nickname']} ({player['player_code']}) in {category['name']}",
-                ),
-            )
-
-            _create_notification(
+            ticket = _insert_ticket(
                 cur,
-                current_user["id"],
-                ticket["id"],
+                title=payload.title,
+                description=payload.description,
+                priority=payload.priority,
+                status="REGISTERED",
+                final_resolution=None,
+                requester_id=current_user["id"],
+                category_id=category["id"],
+                player_id=player["id"],
+            )
+            _add_history(
+                cur, ticket["id"], current_user["id"],
+                "APPEAL" if is_appeal else "CREATION",
+                None, "REGISTERED",
+                f"Ticket created for {player['nickname']} ({player['player_code']}) in {category['name']}",
+            )
+            create_notification(
+                cur, current_user["id"], ticket["id"],
                 f"Ticket {ticket['code']} registered under {category['name']}.",
             )
 
@@ -592,6 +456,9 @@ def create_ticket(
         conn.close()
 
 
+# ===========================================================================
+# Consultar tickets
+# ===========================================================================
 @router.get("")
 def list_tickets(
     status: TicketStatusType | None = None,
@@ -599,6 +466,7 @@ def list_tickets(
     category_id: int | None = Query(default=None, gt=0),
     player_code: str | None = Query(default=None, min_length=1, max_length=10),
     assignee_id: int | None = Query(default=None, gt=0),
+    unassigned: bool = False,
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
     current_user: dict = Depends(get_current_user),
@@ -606,7 +474,7 @@ def list_tickets(
     where: list[str] = []
     params: list = []
 
-    # CUSTOMER solo ve sus tickets; HELPER y ADMIN ven todos.
+    # CUSTOMER solo ve sus tickets; el staff ve la bandeja general.
     is_customer = current_user["role"] == "CUSTOMER"
     if is_customer:
         where.append("t.requester_id = %s")
@@ -624,9 +492,12 @@ def list_tickets(
     if player_code:
         where.append("p.player_code = %s")
         params.append(player_code)
-    if assignee_id and not is_customer:
-        where.append("t.assignee_id = %s")
-        params.append(assignee_id)
+    if not is_customer:
+        if assignee_id:
+            where.append("t.assignee_id = %s")
+            params.append(assignee_id)
+        if unassigned:
+            where.append("t.assignee_id IS NULL")
 
     where_sql = ("WHERE " + " AND ".join(where)) if where else ""
     staff_cols = "" if is_customer else "t.requester_id, t.assignee_id,"
@@ -652,7 +523,6 @@ def list_tickets(
                 (*params, limit, offset),
             )
             tickets = cur.fetchall()
-
             cur.execute(
                 f"""
                 SELECT COUNT(*) AS total
@@ -683,6 +553,7 @@ def get_ticket_detail(
                        ru.full_name AS requester_name,
                        t.assignee_id, au.full_name AS assignee_name,
                        t.category_id, c.name AS category_name,
+                       c.is_appeal AS category_is_appeal, c.is_activation AS category_is_activation,
                        t.player_id, p.player_code, p.nickname, p.player_status,
                        t.reopen_count, t.suspended_appeal_attempts,
                        t.created_at, t.updated_at
@@ -722,27 +593,123 @@ def get_ticket_detail(
         conn.close()
 
 
+# ===========================================================================
+# Asignacion manual (ADMIN / OWNER) y autoasignacion
+# ===========================================================================
+@router.post("/auto-assign")
+def auto_assign_tickets(
+    current_user: dict = Depends(require_roles(*ADMIN_ROLES)),
+):
+    """Reparte los tickets sin responsable (REGISTERED o REOPENED sin asignado) por orden de
+    llegada, siempre al HELPER con MENOR carga, hasta MAX_ACTIVE_TICKETS_PER_HELPER (3) tickets
+    activos por HELPER. Los tickets que no caben quedan pendientes."""
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            # Candado: dos autoasignaciones simultaneas no deben repartir el mismo cupo.
+            cur.execute("SELECT pg_advisory_xact_lock(84217001);")
+
+            cur.execute(
+                """
+                SELECT id, code, requester_id, current_status
+                FROM public.tickets
+                WHERE current_status IN ('REGISTERED', 'REOPENED')
+                  AND assignee_id IS NULL
+                ORDER BY created_at ASC, id ASC
+                FOR UPDATE;
+                """
+            )
+            pending = cur.fetchall()
+
+            cur.execute(
+                """
+                SELECT u.id, u.full_name,
+                       (SELECT COUNT(*) FROM public.tickets t
+                        WHERE t.assignee_id = u.id AND t.current_status <> 'CLOSED') AS load
+                FROM public.users u
+                JOIN public.roles r ON u.role_id = r.id
+                WHERE r.name = 'HELPER' AND u.account_status = 'ACTIVE'
+                ORDER BY u.id;
+                """
+            )
+            helpers = [dict(h) for h in cur.fetchall()]
+
+            assigned = []
+            for ticket in pending:
+                candidates = [h for h in helpers if h["load"] < MAX_ACTIVE_TICKETS_PER_HELPER]
+                if not candidates:
+                    break
+                chosen = min(candidates, key=lambda h: (h["load"], h["id"]))
+
+                cur.execute(
+                    """
+                    UPDATE public.tickets
+                    SET assignee_id = %s, current_status = 'ASSIGNED', updated_at = CURRENT_TIMESTAMP
+                    WHERE id = %s;
+                    """,
+                    (chosen["id"], ticket["id"]),
+                )
+                chosen["load"] += 1
+                _add_history(
+                    cur, ticket["id"], current_user["id"], "ASSIGNMENT",
+                    ticket["current_status"], "ASSIGNED",
+                    f"Auto-assigned to {chosen['full_name']} (active tickets: {chosen['load']}/{MAX_ACTIVE_TICKETS_PER_HELPER}).",
+                )
+                create_notification(
+                    cur, ticket["requester_id"], ticket["id"],
+                    f"Ticket {ticket['code']} was assigned to support.",
+                )
+                create_notification(
+                    cur, chosen["id"], ticket["id"],
+                    f"Ticket {ticket['code']} was assigned to you.",
+                )
+                assigned.append(
+                    {
+                        "ticket_id": ticket["id"],
+                        "code": ticket["code"],
+                        "assignee_id": chosen["id"],
+                        "assignee_name": chosen["full_name"],
+                    }
+                )
+
+        conn.commit()
+        return {
+            "assigned_count": len(assigned),
+            "pending_unassigned": len(pending) - len(assigned),
+            "assigned": assigned,
+            "helper_workload": [
+                {"helper_id": h["id"], "helper": h["full_name"], "active_tickets": h["load"],
+                 "capacity": MAX_ACTIVE_TICKETS_PER_HELPER}
+                for h in helpers
+            ],
+        }
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception as exc:
+        conn.rollback()
+        raise server_error("Error auto-assigning tickets", exc)
+    finally:
+        conn.close()
+
+
 @router.post("/{ticket_id}/assign")
 def assign_ticket(
     ticket_id: int,
     payload: TicketAssign,
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_roles(*ADMIN_ROLES)),
 ):
-    if current_user["role"] not in ("HELPER", "ADMIN"):
-        raise HTTPException(status_code=403, detail="Only HELPER or ADMIN can assign tickets")
-
-    target_assignee_id = payload.assignee_id or current_user["id"]
-    if current_user["role"] == "HELPER" and target_assignee_id != current_user["id"]:
-        raise HTTPException(status_code=403, detail="HELPER can only assign tickets to themselves")
-
+    """Asignacion manual a un HELPER activo. La hace el ADMIN/OWNER (un HELPER no se asigna tickets).
+    La asignacion manual NO aplica el tope de 3: el administrador puede sobrecargar a proposito."""
     conn = get_connection()
     try:
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT id, code, current_status, requester_id
+                SELECT id, code, requester_id, assignee_id, current_status
                 FROM public.tickets
-                WHERE id = %s;
+                WHERE id = %s
+                FOR UPDATE;
                 """,
                 (ticket_id,),
             )
@@ -750,8 +717,6 @@ def assign_ticket(
             if not ticket:
                 raise HTTPException(status_code=404, detail="Ticket not found")
 
-            # Antes se podia "asignar" un ticket SUSPENDED o CLOSED y quedaba en ASSIGNED,
-            # saltandose la suspension del jugador y el limite de reaperturas.
             if ticket["current_status"] in NON_ASSIGNABLE_STATUSES:
                 raise HTTPException(
                     status_code=400,
@@ -765,52 +730,32 @@ def assign_ticket(
                 JOIN public.roles r ON u.role_id = r.id
                 WHERE u.id = %s;
                 """,
-                (target_assignee_id,),
+                (payload.assignee_id,),
             )
             assignee = cur.fetchone()
-            if not assignee or assignee["role"] not in ("HELPER", "ADMIN"):
-                raise HTTPException(status_code=400, detail="Assignee must be a valid HELPER or ADMIN")
+            if not assignee:
+                raise HTTPException(status_code=404, detail="Assignee user not found")
+            if assignee["role"] != "HELPER":
+                raise HTTPException(status_code=400, detail="Tickets can only be assigned to HELPER accounts")
             if assignee["account_status"] != "ACTIVE":
                 raise HTTPException(status_code=400, detail="Assignee account is not ACTIVE")
 
-            prev_status = ticket["current_status"]
+            previous = ticket["current_status"]
             cur.execute(
-                """
+                f"""
                 UPDATE public.tickets
-                SET assignee_id = %s,
-                    current_status = 'ASSIGNED',
-                    updated_at = CURRENT_TIMESTAMP
+                SET assignee_id = %s, current_status = 'ASSIGNED', updated_at = CURRENT_TIMESTAMP
                 WHERE id = %s
-                RETURNING id, code, current_status, assignee_id, suspended_appeal_attempts, updated_at;
+                RETURNING {TICKET_COLUMNS};
                 """,
-                (target_assignee_id, ticket_id),
+                (assignee["id"], ticket_id),
             )
             updated = cur.fetchone()
+            _add_history(cur, ticket_id, current_user["id"], "ASSIGNMENT", previous, "ASSIGNED", payload.note)
 
-            cur.execute(
-                """
-                INSERT INTO public.ticket_history (
-                    ticket_id, actor_id, event_type, previous_status, new_status, reason_or_note
-                )
-                VALUES (%s, %s, 'ASSIGNMENT', %s, 'ASSIGNED', %s);
-                """,
-                (ticket_id, current_user["id"], prev_status, payload.note.strip()),
-            )
-
-            _create_notification(
-                cur,
-                ticket["requester_id"],
-                ticket_id,
-                f"Ticket {ticket['code']} was assigned to support.",
-            )
-            # Tambien se avisa a quien recibe el ticket (si no es quien lo asigna).
-            if target_assignee_id not in (current_user["id"], ticket["requester_id"]):
-                _create_notification(
-                    cur,
-                    target_assignee_id,
-                    ticket_id,
-                    f"Ticket {ticket['code']} was assigned to you.",
-                )
+            create_notification(cur, ticket["requester_id"], ticket_id, f"Ticket {ticket['code']} was assigned to support.")
+            if assignee["id"] != ticket["requester_id"]:
+                create_notification(cur, assignee["id"], ticket_id, f"Ticket {ticket['code']} was assigned to you.")
 
         conn.commit()
         return updated
@@ -824,7 +769,10 @@ def assign_ticket(
         conn.close()
 
 
-@router.post("/{ticket_id}/notes")
+# ===========================================================================
+# Notas / observaciones
+# ===========================================================================
+@router.post("/{ticket_id}/notes", status_code=201)
 def add_ticket_note(
     ticket_id: int,
     payload: TicketNoteCreate,
@@ -835,11 +783,11 @@ def add_ticket_note(
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT t.id, t.title, t.category_id, t.current_status, t.requester_id,
-                       t.player_id, p.player_code, p.player_status
-                FROM public.tickets t
-                LEFT JOIN public.players p ON t.player_id = p.id
-                WHERE t.id = %s;
+                SELECT id, code, title, description, requester_id, assignee_id, current_status,
+                       category_id, player_id
+                FROM public.tickets
+                WHERE id = %s
+                FOR UPDATE;
                 """,
                 (ticket_id,),
             )
@@ -848,87 +796,49 @@ def add_ticket_note(
                 raise HTTPException(status_code=404, detail="Ticket not found")
 
             if current_user["role"] == "CUSTOMER" and ticket["requester_id"] != current_user["id"]:
-                raise HTTPException(status_code=403, detail="Access denied to this ticket")
+                raise HTTPException(status_code=403, detail="You can only add notes to your own tickets")
 
-            if payload.is_appeal and ticket["player_id"]:
-                # Bloquea la fila del jugador para que dos apelaciones simultaneas
-                # no pasen la comprobacion de "ya fue apelado" al mismo tiempo.
+            event_type = "OBSERVATION"
+            if payload.is_appeal:
+                if not ticket["player_id"]:
+                    raise HTTPException(status_code=400, detail="This ticket has no player to appeal")
+                # Bloquea la fila del jugador y lee su estado ACTUAL.
                 cur.execute(
-                    "SELECT id FROM public.players WHERE id = %s FOR UPDATE;",
+                    "SELECT id, player_code, player_status FROM public.players WHERE id = %s FOR UPDATE;",
                     (ticket["player_id"],),
                 )
-
-            if payload.is_appeal:
-                if ticket["player_status"] == "SUSPENDED" and ticket["player_id"]:
-                    attempt_num = _record_suspended_appeal_attempt(
-                        cur,
-                        current_user["id"],
-                        ticket["category_id"],
-                        ticket["player_id"],
-                        ticket["player_code"] or str(ticket["player_id"]),
-                        ticket["title"],
-                        payload.note,
-                        existing_ticket_id=ticket["id"],
-                    )
-                    if attempt_num >= 3:
-                        _suspend_support_account_for_third_suspended_appeal(
-                            conn,
-                            cur,
-                            current_user["id"],
-                            ticket["player_code"] or str(ticket["player_id"]),
-                        )
-                        raise HTTPException(
-                            status_code=403,
-                            detail=(
-                                "Third appeal attempt for a suspended player rejected. "
-                                "Your support account has been suspended."
-                            ),
-                        )
-
-                    conn.commit()
+                player = cur.fetchone()
+                if player["player_status"] == "IN_REST":
                     raise HTTPException(
                         status_code=403,
-                        detail=(
-                            f"Suspended players cannot be appealed. Appeal attempt rejected "
-                            f"({attempt_num}/3 before support account suspension)."
-                        ),
+                        detail="Players in IN_REST can only submit activation requests.",
                     )
-
-                if ticket["player_id"] and _player_already_appealed(cur, ticket["player_id"]):
-                    _suspend_support_account_for_duplicate_appeal(
-                        conn,
-                        cur,
-                        current_user["id"],
-                        ticket["player_code"] or str(ticket["player_id"]),
-                    )
-                    raise HTTPException(
-                        status_code=403,
-                        detail="This player ban/block has already been appealed. Your support account has been suspended.",
-                    )
-
-            event_type = "APPEAL" if payload.is_appeal else "OBSERVATION"
-            cur.execute(
-                """
-                INSERT INTO public.ticket_history (
-                    ticket_id, actor_id, event_type, previous_status, new_status, reason_or_note
+                _handle_appeal_rules(
+                    conn, cur,
+                    actor_id=current_user["id"],
+                    player=player,
+                    category_id=ticket["category_id"],
+                    title=ticket["title"],
+                    description=payload.note,
+                    existing_ticket_id=ticket_id,
                 )
-                VALUES (%s, %s, %s, %s, %s, %s)
-                RETURNING id, ticket_id, actor_id, event_type, previous_status,
-                          new_status, reason_or_note, changed_at;
-                """,
-                (
-                    ticket_id,
-                    current_user["id"],
-                    event_type,
-                    ticket["current_status"],
-                    ticket["current_status"],
-                    payload.note.strip(),
-                ),
-            )
-            entry = cur.fetchone()
+                event_type = "APPEAL"
+
+            current = ticket["current_status"]
+            _add_history(cur, ticket_id, current_user["id"], event_type, current, current, payload.note)
+            cur.execute("UPDATE public.tickets SET updated_at = CURRENT_TIMESTAMP WHERE id = %s;", (ticket_id,))
+
+            # Avisa a la otra parte: si escribe el solicitante, al responsable; si no, al solicitante.
+            if current_user["id"] == ticket["requester_id"]:
+                if ticket["assignee_id"]:
+                    create_notification(cur, ticket["assignee_id"], ticket_id,
+                                        f"New note on ticket {ticket['code']}.")
+            else:
+                create_notification(cur, ticket["requester_id"], ticket_id,
+                                    f"New note on ticket {ticket['code']}.")
 
         conn.commit()
-        return entry
+        return {"ticket_id": ticket_id, "event_type": event_type, "current_status": current, "note": payload.note}
     except HTTPException:
         conn.rollback()
         raise
@@ -939,6 +849,9 @@ def add_ticket_note(
         conn.close()
 
 
+# ===========================================================================
+# Reapertura (solo el solicitante)
+# ===========================================================================
 @router.post("/{ticket_id}/reopen")
 def reopen_ticket(
     ticket_id: int,
@@ -950,11 +863,12 @@ def reopen_ticket(
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT t.id, t.code, t.current_status, t.reopen_count, t.requester_id,
-                       p.player_status
+                SELECT t.id, t.code, t.requester_id, t.assignee_id, t.current_status,
+                       t.reopen_count, p.player_status
                 FROM public.tickets t
                 LEFT JOIN public.players p ON t.player_id = p.id
-                WHERE t.id = %s;
+                WHERE t.id = %s
+                FOR UPDATE OF t;
                 """,
                 (ticket_id,),
             )
@@ -962,59 +876,54 @@ def reopen_ticket(
             if not ticket:
                 raise HTTPException(status_code=404, detail="Ticket not found")
 
-            if current_user["role"] == "CUSTOMER" and ticket["requester_id"] != current_user["id"]:
-                raise HTTPException(status_code=403, detail="You can only reopen your own tickets")
+            if ticket["requester_id"] != current_user["id"]:
+                raise HTTPException(status_code=403, detail="Only the ticket requester can request a reopen")
 
-            if ticket["player_status"] == "SUSPENDED" or ticket["current_status"] == "SUSPENDED":
-                raise HTTPException(
-                    status_code=403,
-                    detail="Tickets belonging to a suspended player cannot be reopened.",
-                )
+            if ticket["current_status"] == "SUSPENDED" or ticket["player_status"] == "SUSPENDED":
+                raise HTTPException(status_code=403, detail="Tickets of a suspended player cannot be reopened")
 
-            if ticket["current_status"] not in ("RESOLVED", "CLOSED", "REJECTED"):
+            if ticket["current_status"] not in REOPENABLE_STATUSES:
                 raise HTTPException(
                     status_code=400,
-                    detail=f"Ticket in status '{ticket['current_status']}' cannot be reopened",
+                    detail="Only RESOLVED or REJECTED tickets can be reopened (CLOSED is definitive)",
                 )
 
-            if ticket["reopen_count"] >= 3:
-                raise HTTPException(
-                    status_code=400,
-                    detail="Maximum reopen limit (3) reached for this ticket",
-                )
-
-            next_reopen_count = ticket["reopen_count"] + 1
-            prev_status = ticket["current_status"]
-
+            # Un intento de apelacion rechazado sobre un jugador suspendido no puede "revivirse":
+            # seria una forma de saltarse la regla de apelacion unica.
             cur.execute(
                 """
+                SELECT 1 FROM public.ticket_history
+                WHERE ticket_id = %s AND event_type = 'APPEAL' AND reason_or_note LIKE %s
+                LIMIT 1;
+                """,
+                (ticket_id, REJECTED_APPEAL_PREFIX + "%"),
+            )
+            if cur.fetchone():
+                raise HTTPException(status_code=400, detail="Rejected appeal attempts cannot be reopened")
+
+            if ticket["reopen_count"] >= MAX_REOPENS:
+                raise HTTPException(status_code=400, detail=f"Reopen limit reached ({MAX_REOPENS})")
+
+            previous = ticket["current_status"]
+            cur.execute(
+                f"""
                 UPDATE public.tickets
                 SET current_status = 'REOPENED',
-                    reopen_count = %s,
+                    reopen_count = reopen_count + 1,
+                    final_resolution = NULL,
                     updated_at = CURRENT_TIMESTAMP
                 WHERE id = %s
-                RETURNING id, code, current_status, reopen_count, suspended_appeal_attempts, updated_at;
+                RETURNING {TICKET_COLUMNS};
                 """,
-                (next_reopen_count, ticket_id),
+                (ticket_id,),
             )
             updated = cur.fetchone()
-
-            cur.execute(
-                """
-                INSERT INTO public.ticket_history (
-                    ticket_id, actor_id, event_type, previous_status, new_status, reason_or_note
-                )
-                VALUES (%s, %s, 'REOPEN', %s, 'REOPENED', %s);
-                """,
-                (ticket_id, current_user["id"], prev_status, payload.reason.strip()),
+            _add_history(
+                cur, ticket_id, current_user["id"], "REOPEN", previous, "REOPENED",
+                f"{payload.reason} (reopen {updated['reopen_count']}/{MAX_REOPENS})",
             )
-
-            _create_notification(
-                cur,
-                ticket["requester_id"],
-                ticket_id,
-                f"Ticket {ticket['code']} reopened ({next_reopen_count}/3).",
-            )
+            if ticket["assignee_id"]:
+                create_notification(cur, ticket["assignee_id"], ticket_id, f"Ticket {ticket['code']} was reopened.")
 
         conn.commit()
         return updated
@@ -1028,26 +937,34 @@ def reopen_ticket(
         conn.close()
 
 
+# ===========================================================================
+# Cambio de estado del ticket (HELPER asignado / ADMIN / OWNER)
+# ===========================================================================
 @router.patch("/{ticket_id}/status")
 def update_ticket_status(
     ticket_id: int,
     payload: TicketStatusUpdate,
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_roles(*STAFF_ROLES)),
 ):
-    if current_user["role"] not in ("HELPER", "ADMIN"):
-        raise HTTPException(status_code=403, detail="Only HELPER or ADMIN can update ticket status")
+    actor_role = current_user["role"]
+    if payload.suspend_requester_account and actor_role not in ADMIN_ROLES:
+        raise HTTPException(status_code=403, detail="Only ADMIN or OWNER can suspend a user account")
 
-    if payload.suspend_requester_account and current_user["role"] != "ADMIN":
-        raise HTTPException(status_code=403, detail="Only ADMIN can suspend a user account")
+    if payload.new_status == "RESOLVED" and not payload.final_resolution:
+        raise HTTPException(status_code=400, detail="final_resolution is required to mark a ticket as RESOLVED")
 
     conn = get_connection()
     try:
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT id, code, current_status, requester_id
-                FROM public.tickets
-                WHERE id = %s;
+                SELECT t.id, t.code, t.requester_id, t.assignee_id, t.current_status,
+                       t.final_resolution, ru.role_id, r.name AS requester_role
+                FROM public.tickets t
+                JOIN public.users ru ON t.requester_id = ru.id
+                JOIN public.roles r ON ru.role_id = r.id
+                WHERE t.id = %s
+                FOR UPDATE OF t;
                 """,
                 (ticket_id,),
             )
@@ -1055,17 +972,20 @@ def update_ticket_status(
             if not ticket:
                 raise HTTPException(status_code=404, detail="Ticket not found")
 
-            prev_status = ticket["current_status"]
+            # Un HELPER no se asigna tickets (lo hace el ADMIN), asi que solo trabaja los suyos.
+            if actor_role == "HELPER" and ticket["assignee_id"] != current_user["id"]:
+                raise HTTPException(
+                    status_code=403,
+                    detail="HELPER can only change the status of tickets assigned to them",
+                )
 
-            # Validacion de transiciones: antes un HELPER podia pasar cualquier ticket a
-            # cualquier estado (por ejemplo CLOSED -> IN_PROGRESS, esquivando el limite de 3
-            # reaperturas, o sacar un ticket de SUSPENDED mientras el jugador seguia suspendido).
+            prev_status = ticket["current_status"]
             allowed = ALLOWED_TRANSITIONS.get(prev_status, set())
             if payload.new_status not in allowed:
                 if prev_status == "SUSPENDED":
                     detail = "Ticket is SUSPENDED because its player is suspended; change the player status instead."
-                elif prev_status in ("CLOSED", "REJECTED", "RESOLVED") and not allowed:
-                    detail = f"Ticket in status '{prev_status}' can only be reopened through /reopen"
+                elif prev_status == "CLOSED":
+                    detail = "Ticket is CLOSED and cannot be modified"
                 else:
                     detail = (
                         f"Cannot change status from '{prev_status}' to '{payload.new_status}'. "
@@ -1073,78 +993,61 @@ def update_ticket_status(
                     )
                 raise HTTPException(status_code=400, detail=detail)
 
-            if payload.suspend_requester_account and ticket["requester_id"] == current_user["id"]:
-                raise HTTPException(status_code=400, detail="You cannot suspend your own account")
+            # Resolucion final: se fija al RESOLVER o RECHAZAR; al CERRAR se conserva la que ya tenia.
+            if payload.new_status == "RESOLVED":
+                final_resolution = payload.final_resolution
+            elif payload.new_status == "REJECTED":
+                final_resolution = payload.final_resolution or payload.reason_or_note
+            elif payload.new_status == "CLOSED":
+                final_resolution = ticket["final_resolution"] or payload.final_resolution or payload.reason_or_note
+            else:
+                final_resolution = ticket["final_resolution"]
 
-            final_res = (
-                payload.reason_or_note.strip()
-                if payload.new_status in ("RESOLVED", "CLOSED", "REJECTED")
-                else None
-            )
+            requester_suspended = False
+            if payload.suspend_requester_account:
+                if ticket["requester_id"] == current_user["id"]:
+                    raise HTTPException(status_code=400, detail="You cannot suspend your own account")
+                if ROLE_RANK[ticket["requester_role"]] >= ROLE_RANK[actor_role]:
+                    raise HTTPException(
+                        status_code=403,
+                        detail=f"{actor_role} cannot suspend {ticket['requester_role']} accounts",
+                    )
 
             cur.execute(
-                """
+                f"""
                 UPDATE public.tickets
-                SET current_status = %s,
-                    assignee_id = COALESCE(assignee_id, %s),
-                    final_resolution = COALESCE(%s, final_resolution),
-                    updated_at = CURRENT_TIMESTAMP
+                SET current_status = %s, final_resolution = %s, updated_at = CURRENT_TIMESTAMP
                 WHERE id = %s
-                RETURNING id, code, current_status, assignee_id, final_resolution,
-                          suspended_appeal_attempts, updated_at;
+                RETURNING {TICKET_COLUMNS};
                 """,
-                (payload.new_status, current_user["id"], final_res, ticket_id),
+                (payload.new_status, final_resolution, ticket_id),
             )
             updated = cur.fetchone()
 
-            event_type = "CLOSE" if payload.new_status == "CLOSED" else "STATUS_CHANGE"
-            cur.execute(
-                """
-                INSERT INTO public.ticket_history (
-                    ticket_id, actor_id, event_type, previous_status, new_status, reason_or_note
-                )
-                VALUES (%s, %s, %s, %s, %s, %s);
-                """,
-                (
-                    ticket_id,
-                    current_user["id"],
-                    event_type,
-                    prev_status,
-                    payload.new_status,
-                    payload.reason_or_note.strip(),
-                ),
+            _add_history(
+                cur, ticket_id, current_user["id"],
+                "CLOSE" if payload.new_status == "CLOSED" else "STATUS_CHANGE",
+                prev_status, payload.new_status, payload.reason_or_note,
+            )
+            create_notification(
+                cur, ticket["requester_id"], ticket_id,
+                f"Ticket {ticket['code']} changed from {prev_status} to {payload.new_status}.",
             )
 
-            suspended_user = False
             if payload.suspend_requester_account:
-                reason = (payload.suspension_reason or payload.reason_or_note).strip()
-                cur.execute(
-                    """
-                    UPDATE public.users
-                    SET account_status = 'SUSPENDED',
-                        status_reason = %s
-                    WHERE id = %s;
-                    """,
-                    (reason, ticket["requester_id"]),
+                reason = payload.suspension_reason or f"Suspended by {actor_role} while handling ticket {ticket['code']}."
+                previous_user_status = set_user_status(
+                    cur, ticket["requester_id"], "SUSPENDED", reason, current_user["id"]
                 )
-                suspended_user = True
-                # Antes el usuario suspendido no recibia ningun aviso de su suspension.
-                _create_notification(
-                    cur,
-                    ticket["requester_id"],
-                    ticket_id,
-                    f"Your support account has been suspended. Reason: {reason}",
-                )
-
-            _create_notification(
-                cur,
-                ticket["requester_id"],
-                ticket_id,
-                f"Ticket {ticket['code']} status changed to {payload.new_status}.",
-            )
+                if previous_user_status != "SUSPENDED":
+                    create_notification(
+                        cur, ticket["requester_id"], ticket_id,
+                        f"Your support account has been suspended. Reason: {reason}",
+                    )
+                requester_suspended = True
 
         conn.commit()
-        return {**updated, "requester_suspended": suspended_user}
+        return {**updated, "requester_suspended": requester_suspended}
     except HTTPException:
         conn.rollback()
         raise
@@ -1155,38 +1058,34 @@ def update_ticket_status(
         conn.close()
 
 
+# ===========================================================================
+# Cambio de estado del jugador (HELPER / ADMIN / OWNER)
+# ===========================================================================
 @router.patch("/players/{player_id}/status")
 def update_player_status(
     player_id: int,
     payload: PlayerStatusUpdate,
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_roles(*STAFF_ROLES)),
 ):
-    if current_user["role"] not in ("HELPER", "ADMIN"):
-        raise HTTPException(status_code=403, detail="Only HELPER or ADMIN can update player status")
-
     conn = get_connection()
     try:
         with conn.cursor() as cur:
             cur.execute(
-                """
-                SELECT id, player_status
-                FROM public.players
-                WHERE id = %s
-                FOR UPDATE;
-                """,
+                "SELECT id, player_status FROM public.players WHERE id = %s FOR UPDATE;",
                 (player_id,),
             )
             current_player = cur.fetchone()
             if not current_player:
                 raise HTTPException(status_code=404, detail="Player not found")
-            previous_player_status = current_player["player_status"]
+
+            previous_status = current_player["player_status"]
+            if previous_status == payload.player_status:
+                raise HTTPException(status_code=400, detail=f"Player already has status {payload.player_status}")
 
             cur.execute(
                 """
                 UPDATE public.players
-                SET player_status = %s,
-                    status_reason = %s,
-                    updated_at = CURRENT_TIMESTAMP
+                SET player_status = %s, status_reason = %s, updated_at = CURRENT_TIMESTAMP
                 WHERE id = %s
                 RETURNING id, player_code, nickname, game_username, player_status, status_reason, updated_at;
                 """,
@@ -1194,51 +1093,48 @@ def update_player_status(
             )
             player = cur.fetchone()
 
-            # Antes se sincronizaban los tickets en CUALQUIER cambio de estado (ACTIVE -> IN_REST,
-            # por ejemplo), reiniciando el contador de apelaciones y "restaurando" tickets que
-            # el jugador nunca habia dejado suspendidos. Ahora solo cuando se ENTRA o se SALE
-            # de SUSPENDED.
-            was_suspended = previous_player_status == "SUSPENDED"
+            cur.execute(
+                """
+                INSERT INTO public.player_status_history
+                    (player_id, previous_status, new_status, changed_by_user_id, reason)
+                VALUES (%s, %s, %s, %s, %s);
+                """,
+                (player_id, previous_status, payload.player_status, current_user["id"], payload.status_reason),
+            )
+
+            # Los tickets solo se sincronizan al ENTRAR o SALIR de SUSPENDED.
+            was_suspended = previous_status == "SUSPENDED"
             is_suspended = payload.player_status == "SUSPENDED"
-            synced_tickets = 0
+            synced = 0
             if was_suspended != is_suspended:
-                synced_tickets = _sync_tickets_with_player_status(
-                    cur,
-                    current_user["id"],
-                    player["id"],
-                    player["nickname"],
-                    payload.player_status,
-                    payload.status_reason,
+                synced = _sync_tickets_with_player_status(
+                    cur, current_user["id"], player["id"], player["nickname"],
+                    payload.player_status, payload.status_reason,
                 )
 
-            notified_users: list[int] = []
+            notified: list[int] = []
             if is_suspended and not was_suspended:
                 cur.execute(
                     """
-                    SELECT DISTINCT t.requester_id, t.id AS ticket_id
-                    FROM public.tickets t
-                    WHERE t.player_id = %s;
+                    SELECT DISTINCT requester_id
+                    FROM public.tickets
+                    WHERE player_id = %s AND current_status = 'SUSPENDED';
                     """,
-                    (player["id"],),
+                    (player_id,),
                 )
-                linked_accounts = cur.fetchall()
-                notification_text = f"The game user {player['nickname']} was suspended."
-                for acc in linked_accounts:
-                    _create_notification(
-                        cur,
-                        acc["requester_id"],
-                        acc["ticket_id"],
-                        notification_text,
+                for row in cur.fetchall():
+                    create_notification(
+                        cur, row["requester_id"], None,
+                        f"Player {player['nickname']} was suspended. Your related tickets were set to SUSPENDED.",
                     )
-                    if acc["requester_id"] not in notified_users:
-                        notified_users.append(acc["requester_id"])
+                    notified.append(row["requester_id"])
 
         conn.commit()
         return {
             **player,
-            "previous_player_status": previous_player_status,
-            "synced_tickets": synced_tickets,
-            "notified_support_user_ids": notified_users,
+            "previous_player_status": previous_status,
+            "synced_tickets": synced,
+            "notified_users": len(notified),
         }
     except HTTPException:
         conn.rollback()

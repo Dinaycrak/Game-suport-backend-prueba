@@ -76,7 +76,8 @@ def get_current_user(
 
             cur.execute(
                 """
-                SELECT u.id, u.email, u.account_status, r.name AS role
+                SELECT u.id, u.full_name, u.email, u.account_status, u.status_reason,
+                       r.name AS role
                 FROM public.users u
                 JOIN public.roles r ON u.role_id = r.id
                 WHERE u.id = %s;
@@ -88,14 +89,20 @@ def get_current_user(
         if not user:
             raise HTTPException(status_code=404, detail="User not found")
 
-        # La base permite ACTIVE, BLOCKED y SUSPENDED. Solo ACTIVE puede operar.
+        # Solo ACTIVE puede operar; una cuenta SUSPENDED es rechazada en cada peticion,
+        # aunque su token siga vigente.
         if user["account_status"] != "ACTIVE":
             raise HTTPException(
                 status_code=403,
                 detail=f"Account is {user['account_status'].lower()}. Access denied.",
             )
 
-        if sys_settings and sys_settings["in_maintenance"] and user["role"] != "ADMIN":
+        # En mantenimiento solo pueden operar ADMIN y OWNER.
+        if (
+            sys_settings
+            and sys_settings["in_maintenance"]
+            and user["role"] not in ("ADMIN", "OWNER")
+        ):
             raise HTTPException(
                 status_code=503,
                 detail=sys_settings["maintenance_message"] or "In Maintenance",

@@ -1,42 +1,64 @@
+"""Datos semilla del sistema Game Support.
+
+    python seed_data.py            -> inserta lo que falte (no borra nada, se puede repetir)
+    python seed_data.py --reset    -> BORRA TODAS LAS TABLAS y vuelve a sembrar (pide confirmacion)
+    python seed_data.py --reset --yes   -> igual, sin preguntar (para scripts)
+"""
+import sys
+
 from app.db import get_connection
 from app.dependencies import hash_password
 
+TABLES = (
+    "notifications, ticket_history, tickets, player_status_history, players, "
+    "user_status_history, users, categories, roles, system_settings"
+)
+
+# (nombre, descripcion, is_appeal, is_activation)
+# OJO: el TIPO de ticket lo definen las banderas is_appeal / is_activation, no el nombre.
+CATEGORIES = [
+    ("Account Appeal", "Apelacion de bloqueo o baneo de un jugador", True, False),
+    ("Account Activation", "Activacion de una cuenta en descanso (IN_REST)", False, True),
+    ("Bug Report", "Errores o fallos del juego", False, False),
+    ("Hack Report", "Reporte de trampas o hacks", False, False),
+    ("Payment Issue", "Problemas con compras o cobros", False, False),
+    ("Suggestion", "Sugerencias para el juego", False, False),
+    ("Player Report", "Reporte de conducta de otro jugador", False, False),
+    ("General Support", "Otras consultas de soporte", False, False),
+]
+
+
+def reset() -> None:
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(f"TRUNCATE {TABLES} RESTART IDENTITY CASCADE;")
+    print("Todas las tablas fueron vaciadas.")
+
 
 def seed() -> None:
-    customer_hash = hash_password("Customer1-123*")
-    helper_hash = hash_password("Helper1-123*")
+    owner_hash = hash_password("Owner1-123*")
     admin_hash = hash_password("Admin1-123*")
+    helper_hash = hash_password("Helper1-123*")
+    customer_hash = hash_password("Customer1-123*")
     player_hash = hash_password("Player1-123*")
 
     with get_connection() as conn:
         with conn.cursor() as cur:
-            # 0) Datos base que el sistema necesita para funcionar. Antes el seed asumia
-            #    que ya existian (si faltaban roles fallaba con KeyError, y sin categorias
-            #    no se podia crear ningun ticket).
-            for role_name in ("CUSTOMER", "HELPER", "ADMIN"):
+            for role_name in ("CUSTOMER", "HELPER", "ADMIN", "OWNER"):
                 cur.execute(
                     "INSERT INTO public.roles (name) VALUES (%s) ON CONFLICT (name) DO NOTHING;",
                     (role_name,),
                 )
 
-            # OJO: el backend detecta apelaciones y activaciones por el NOMBRE de la categoria
-            # (si contiene "appeal" o "activation"), por eso esos nombres son importantes.
-            categories = [
-                ("Account Appeal", "Apelacion de bloqueo o baneo de un jugador"),
-                ("Account Activation", "Activacion de una cuenta en descanso (IN_REST)"),
-                ("Bug Report", "Errores o fallos del juego"),
-                ("Payment Issue", "Problemas con compras o cobros"),
-                ("Player Report", "Reporte de conducta de otro jugador"),
-                ("General Support", "Otras consultas de soporte"),
-            ]
-            for cat_name, cat_description in categories:
+            for name, description, is_appeal, is_activation in CATEGORIES:
                 cur.execute(
                     """
-                    INSERT INTO public.categories (name, description, is_active)
-                    VALUES (%s, %s, TRUE)
-                    ON CONFLICT (name) DO NOTHING;
+                    INSERT INTO public.categories (name, description, is_active, is_appeal, is_activation)
+                    VALUES (%s, %s, TRUE, %s, %s)
+                    ON CONFLICT (name) DO UPDATE
+                    SET is_appeal = EXCLUDED.is_appeal, is_activation = EXCLUDED.is_activation;
                     """,
-                    (cat_name, cat_description),
+                    (name, description, is_appeal, is_activation),
                 )
 
             cur.execute(
@@ -47,90 +69,47 @@ def seed() -> None:
                 """
             )
 
-            # Fetch available roles
             cur.execute("SELECT id, name FROM public.roles;")
-            roles_map = {row["name"]: row["id"] for row in cur.fetchall()}
+            roles = {row["name"]: row["id"] for row in cur.fetchall()}
 
-            customer_role_id = roles_map["CUSTOMER"]
-            helper_role_id = roles_map["HELPER"]
-            admin_role_id = roles_map["ADMIN"]
+            users = [("Owner One", "owner1@support.com", owner_hash, "OWNER")]
+            users.append(("Admin One", "admin1@support.com", admin_hash, "ADMIN"))
+            users += [(f"Helper {i}", f"helper{i}@support.com", helper_hash, "HELPER") for i in range(1, 5)]
+            users += [(f"Customer {i}", f"customer{i}@support.com", customer_hash, "CUSTOMER") for i in range(1, 26)]
 
-            support_users: list[tuple[str, str, str, int]] = []
-
-            # 1) 25 customers
-            for i in range(1, 26):
-                support_users.append(
-                    (
-                        f"customer{i}",
-                        f"customer{i}@support.com",
-                        customer_hash,
-                        customer_role_id,
-                    )
-                )
-
-            # 2) 4 helpers
-            for i in range(1, 5):
-                support_users.append(
-                    (
-                        f"helper{i}",
-                        f"helper{i}@support.com",
-                        helper_hash,
-                        helper_role_id,
-                    )
-                )
-
-            # 3) 1 admin
-            support_users.append(
-                (
-                    "admin1",
-                    "admin1@support.com",
-                    admin_hash,
-                    admin_role_id,
-                )
-            )
-
-            # Total support users = 30
-            for full_name, email, pwd_hash, role_id in support_users:
+            for full_name, email, pwd_hash, role_name in users:
                 cur.execute(
                     """
                     INSERT INTO public.users (full_name, email, password_hash, role_id, account_status)
                     VALUES (%s, %s, %s, %s, 'ACTIVE')
                     ON CONFLICT (email) DO NOTHING;
                     """,
-                    (full_name, email, pwd_hash, role_id),
+                    (full_name, email, pwd_hash, roles[role_name]),
                 )
 
-            # 4) 30 game players
-            players: list[tuple[str, str, str, str, str]] = []
             for i in range(1, 31):
-                player_code = f"PLY{i:03d}X9Z1"
-                nickname = f"@player{i}"
-                game_username = f"player{i}_game"
-                players.append(
-                    (
-                        player_code,
-                        nickname,
-                        game_username,
-                        player_hash,
-                        "ACTIVE",
-                    )
-                )
-
-            for player_code, nickname, game_username, pwd_hash, status in players:
                 cur.execute(
                     """
-                    INSERT INTO public.players (player_code, nickname, game_username, password_hash, player_status)
-                    VALUES (%s, %s, %s, %s, %s)
+                    INSERT INTO public.players
+                        (player_code, nickname, game_username, password_hash, player_status)
+                    VALUES (%s, %s, %s, %s, 'ACTIVE')
                     ON CONFLICT (player_code) DO NOTHING;
                     """,
-                    (player_code, nickname, game_username, pwd_hash, status),
+                    (f"PLY{i:03d}X9Z1", f"@player{i}", f"player{i}_game", player_hash),
                 )
 
     print(
-        "Seed completed: roles, 6 categories, system settings, "
-        "30 support users (25 customers, 4 helpers, 1 admin) and 30 players."
+        "Seed completado: 4 roles, 8 categorias, ajustes del sistema, 31 usuarios de soporte "
+        "(1 OWNER, 1 ADMIN, 4 HELPER, 25 CUSTOMER) y 30 jugadores."
     )
 
 
 if __name__ == "__main__":
+    if "--reset" in sys.argv:
+        if "--yes" not in sys.argv:
+            answer = input("Esto BORRA TODOS los datos de la base. Escribe BORRAR para continuar: ")
+            if answer.strip() != "BORRAR":
+                print("Cancelado.")
+                sys.exit(1)
+        reset()
     seed()
