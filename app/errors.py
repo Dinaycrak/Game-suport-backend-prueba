@@ -1,4 +1,9 @@
-"""Manejo central de errores inesperados."""
+"""Manejo central de errores inesperados.
+
+Antes cada endpoint devolvia `detail=f"Error ...: {exc}"`, lo que filtraba al
+cliente mensajes internos de PostgreSQL (nombres de tablas, constraints, etc.).
+Ahora el detalle completo va solo al log del servidor.
+"""
 import logging
 
 from fastapi import HTTPException

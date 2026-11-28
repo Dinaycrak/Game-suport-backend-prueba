@@ -8,6 +8,8 @@ from psycopg.rows import dict_row
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
+# El .env se lee UNA sola vez al importar el modulo. Antes se releia el
+# archivo en cada conexion (o sea, en cada peticion).
 load_dotenv(BASE_DIR / ".env", override=False)
 
 
@@ -27,5 +29,7 @@ def get_connection() -> psycopg.Connection:
     if not db_url:
         raise RuntimeError("DATABASE_URL is not set in .env")
     normalized_url = _normalize_db_url(db_url)
+    # DB_SSLMODE permite usar una base local sin SSL (por ejemplo "disable").
+    # Por defecto sigue siendo "require", igual que antes.
     sslmode = os.getenv("DB_SSLMODE", "require")
     return psycopg.connect(normalized_url, sslmode=sslmode, row_factory=dict_row)
