@@ -32,6 +32,15 @@ def _recent_failures(user_id: int) -> list[float]:
     return recent
 
 
+def _is_valid_player_password(plain_password: str, stored_hash: str | None) -> bool:
+    if not stored_hash:
+        return False
+    try:
+        return bool(verify_password(plain_password, stored_hash))
+    except Exception:
+        return False
+
+
 class VerifyCredentials(BaseModel):
     game_username: str = Field(..., min_length=1, max_length=100)
     password: str = Field(..., min_length=1, max_length=200)
@@ -65,6 +74,8 @@ def verify_credentials(
             detail="Too many failed attempts. Try again in a few minutes.",
         )
 
+    lookup_username = payload.game_username.strip()
+
     conn = get_connection()
     try:
         with conn.cursor() as cur:
@@ -72,13 +83,14 @@ def verify_credentials(
                 """
                 SELECT player_code, nickname, password_hash
                 FROM public.players
-                WHERE game_username = %s;
+                WHERE LOWER(game_username) = LOWER(%s)
+                LIMIT 1;
                 """,
-                (payload.game_username.strip(),),
+                (lookup_username,),
             )
             player = cur.fetchone()
 
-        if not player or not verify_password(payload.password, player["password_hash"]):
+        if not player or not _is_valid_player_password(payload.password, player.get("password_hash")):
             _FAILED_ATTEMPTS.setdefault(current_user["id"], []).append(time.monotonic())
             raise HTTPException(status_code=401, detail="Invalid game username or password")
 
