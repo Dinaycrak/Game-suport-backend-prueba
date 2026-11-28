@@ -20,6 +20,8 @@ logger = logging.getLogger("game_support")
 app = FastAPI(title="Game Support System API", version="1.0.0")
 
 _base_origins = [
+    "https://frontend-game-support.vercel.app",
+    "https://frontend-game-support-p7c6t8ewu-omairrangels-projects.vercel.app",
     "https://orange-dollop-v6457jrwjwj7cx7gp-5173.app.github.dev",
     "http://localhost:3000",
     "http://localhost:5173",
@@ -33,7 +35,7 @@ _origins = list(dict.fromkeys(_base_origins + _env_origins))
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_origins,
-    allow_origin_regex=r"https://.*\.app\.github\.dev$",
+    allow_origin_regex=r"https://.*(\.vercel\.app|\.app\.github\.dev)$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
