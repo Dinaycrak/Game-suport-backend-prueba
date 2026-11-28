@@ -19,17 +19,16 @@ logger = logging.getLogger("game_support")
 
 app = FastAPI(title="Game Support System API", version="1.0.0")
 
-_default_origins = (
-    "https://orange-dollop-v6457jrwjwj7cx7gp-5173.app.github.dev,"
-    "http://localhost:3000,"
-    "http://localhost:5173,"
-    "http://127.0.0.1:5173"
-)
-_origins = [
-    o.strip()
-    for o in os.getenv("CORS_ORIGINS", _default_origins).split(",")
-    if o.strip()
+_base_origins = [
+    "https://orange-dollop-v6457jrwjwj7cx7gp-5173.app.github.dev",
+    "http://localhost:3000",
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
 ]
+_env_origins = [
+    o.strip() for o in os.getenv("CORS_ORIGINS", "").split(",") if o.strip()
+]
+_origins = list(dict.fromkeys(_base_origins + _env_origins))
 
 app.add_middleware(
     CORSMiddleware,
