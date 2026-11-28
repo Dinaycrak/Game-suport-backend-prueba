@@ -44,6 +44,11 @@ class PlayerCreate(BaseModel):
     password: str = Field(..., min_length=8, max_length=72)
 
 
+class PlayerStatusUpdate(BaseModel):
+    player_status: PlayerStatusFilter
+    status_reason: str | None = Field(default=None, max_length=255)
+
+
 # ---------------------------------------------------------------------------
 # Login secundario: "Get your player code"
 # ---------------------------------------------------------------------------
@@ -89,7 +94,12 @@ def verify_credentials(
 @router.get("")
 def list_players(
     player_status: PlayerStatusFilter | None = None,
-    q: str | None = Query(default=None, min_length=1, max_length=60, description="Busca en codigo, nickname y usuario"),
+    q: str | None = Query(
+        default=None,
+        min_length=1,
+        max_length=60,
+        description="Busca en codigo, nickname y usuario",
+    ),
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
     current_user: dict = Depends(require_roles(*STAFF_ROLES)),
@@ -219,12 +229,103 @@ def player_status_history(
 
 
 # ---------------------------------------------------------------------------
+# Actualizar estado del jugador (STAFF: ADMIN, HELPER, OWNER)
+# ---------------------------------------------------------------------------
+def _apply_player_status_update(
+    player_code: str,
+    payload: PlayerStatusUpdate,
+    current_user: dict,
+):
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id, player_code, nickname, game_username, player_status, status_reason
+                FROM public.players
+                WHERE player_code = %s;
+                """,
+                (player_code,),
+            )
+            player = cur.fetchone()
+            if not player:
+                raise HTTPException(status_code=404, detail="Player not found")
+
+            prev_status = player["player_status"]
+            cleaned_reason = payload.status_reason.strip() if payload.status_reason else None
+            next_reason = (
+                None
+                if payload.player_status == "ACTIVE"
+                else (cleaned_reason or f"Status set to {payload.player_status}")
+            )
+
+            cur.execute(
+                """
+                UPDATE public.players
+                SET player_status = %s,
+                    status_reason = %s,
+                    updated_at = NOW()
+                WHERE id = %s
+                RETURNING id, player_code, nickname, game_username, player_status,
+                          status_reason, created_at, updated_at;
+                """,
+                (payload.player_status, next_reason, player["id"]),
+            )
+            updated = cur.fetchone()
+
+            changed_by_id = current_user.get("id")
+            if isinstance(changed_by_id, int):
+                cur.execute(
+                    """
+                    INSERT INTO public.player_status_history
+                        (player_id, previous_status, new_status, reason, changed_by_user_id)
+                    VALUES (%s, %s, %s, %s, %s);
+                    """,
+                    (
+                        player["id"],
+                        prev_status,
+                        payload.player_status,
+                        next_reason,
+                        changed_by_id,
+                    ),
+                )
+        conn.commit()
+        return updated
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception as exc:
+        conn.rollback()
+        raise server_error("Error updating player status", exc)
+    finally:
+        conn.close()
+
+
+@router.patch("/{player_code}/status")
+def patch_player_status(
+    player_code: str,
+    payload: PlayerStatusUpdate,
+    current_user: dict = Depends(require_roles(*STAFF_ROLES)),
+):
+    return _apply_player_status_update(player_code, payload, current_user)
+
+
+@router.put("/{player_code}/status")
+def put_player_status(
+    player_code: str,
+    payload: PlayerStatusUpdate,
+    current_user: dict = Depends(require_roles(*STAFF_ROLES)),
+):
+    return _apply_player_status_update(player_code, payload, current_user)
+
+
+# ---------------------------------------------------------------------------
 # Crear jugador (los jugadores normalmente vienen del juego; util para pruebas)
 # ---------------------------------------------------------------------------
 @router.post("", status_code=201)
 def create_player(
     payload: PlayerCreate,
-    current_user: dict = Depends(require_roles("ADMIN")),
+    current_user: dict = Depends(require_roles("ADMIN", "OWNER")),
 ):
     conn = get_connection()
     try:
