@@ -466,8 +466,13 @@ def list_tickets(
     params: list = []
 
     is_customer = current_user["role"] == "CUSTOMER"
+    is_helper = current_user["role"] == "HELPER"
+
     if is_customer:
         where.append("t.requester_id = %s")
+        params.append(current_user["id"])
+    elif is_helper:
+        where.append("t.assignee_id = %s")
         params.append(current_user["id"])
 
     if status:
@@ -482,7 +487,7 @@ def list_tickets(
     if player_code:
         where.append("p.player_code = %s")
         params.append(player_code)
-    if not is_customer:
+    if not is_customer and not is_helper:
         if assignee_id:
             where.append("t.assignee_id = %s")
             params.append(assignee_id)
@@ -490,7 +495,7 @@ def list_tickets(
             where.append("t.assignee_id IS NULL")
 
     where_sql = ("WHERE " + " AND ".join(where)) if where else ""
-    staff_cols = "" if is_customer else "t.requester_id, t.assignee_id,"
+    staff_cols = "" if is_customer else "t.requester_id, t.assignee_id, au.full_name AS assignee_name,"
 
     conn = get_connection()
     try:
@@ -505,6 +510,7 @@ def list_tickets(
                        t.created_at, t.updated_at
                 FROM public.tickets t
                 JOIN public.categories c ON t.category_id = c.id
+                LEFT JOIN public.users au ON t.assignee_id = au.id
                 LEFT JOIN public.players p ON t.player_id = p.id
                 {where_sql}
                 ORDER BY t.id DESC
@@ -563,6 +569,9 @@ def get_ticket_detail(
 
             if current_user["role"] == "CUSTOMER" and ticket["requester_id"] != current_user["id"]:
                 raise HTTPException(status_code=403, detail="Access denied to this ticket")
+
+            if current_user["role"] == "HELPER" and ticket["assignee_id"] != current_user["id"]:
+                raise HTTPException(status_code=403, detail="Access denied to unassigned ticket")
 
             cur.execute(
                 """
@@ -710,7 +719,7 @@ def assign_ticket(
 
             cur.execute(
                 """
-                SELECT u.id, u.account_status, r.name AS role
+                SELECT u.id, u.full_name, u.account_status, r.name AS role
                 FROM public.users u
                 JOIN public.roles r ON u.role_id = r.id
                 WHERE u.id = %s;
@@ -724,6 +733,26 @@ def assign_ticket(
                 raise HTTPException(status_code=400, detail="Tickets can only be assigned to HELPER accounts")
             if assignee["account_status"] != "ACTIVE":
                 raise HTTPException(status_code=400, detail="Assignee account is not ACTIVE")
+
+            cur.execute(
+                """
+                SELECT COUNT(*) AS active_load
+                FROM public.tickets
+                WHERE assignee_id = %s
+                  AND id <> %s
+                  AND current_status <> 'CLOSED';
+                """,
+                (assignee["id"], ticket_id),
+            )
+            active_load = int(cur.fetchone()["active_load"])
+            if active_load >= MAX_ACTIVE_TICKETS_PER_HELPER:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"Helper {assignee['full_name']} already has the maximum allowed active tickets "
+                        f"({active_load}/{MAX_ACTIVE_TICKETS_PER_HELPER})."
+                    ),
+                )
 
             previous = ticket["current_status"]
             cur.execute(
@@ -743,7 +772,7 @@ def assign_ticket(
                 create_notification(cur, assignee["id"], ticket_id, f"Ticket {ticket['code']} was assigned to you.")
 
         conn.commit()
-        return updated
+        return {**updated, "assignee_name": assignee["full_name"]}
     except HTTPException:
         conn.rollback()
         raise
